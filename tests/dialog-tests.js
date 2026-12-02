@@ -253,18 +253,7 @@
     assert('关键词不区分大小写', api.jobKeywordMatches('Java Spring AI应用', ['java', 'AI应用'], 'all') === true, 'java/AI应用');
     assert('关键词任一命中模式', api.jobKeywordMatches('Python 后端', ['java', 'python'], 'any') === true && api.jobKeywordMatches('Go 后端', ['java', 'python'], 'any') === false, 'any');
 
-    // 15. 聊天记录里已有自己发出的消息时，脚本应判定平台已发过招呼语。
-    clearStage();
-    const chatRecord = render(`
-      <div class="chat-record" style="width:500px;height:240px;overflow:hidden">
-        <div class="chat-message"><div class="item-friend">你好，方便发一份简历吗？</div></div>
-      </div>
-    `);
-    assert('无自己消息时不误判', api.hasExistingOutgoingChatMessage() === false, 'friend-only');
-    chatRecord.insertAdjacentHTML('beforeend', '<div class="chat-message"><div class="item-myself">您好，我对这个岗位比较感兴趣</div></div>');
-    assert('识别平台已发招呼语', api.hasExistingOutgoingChatMessage() === true, 'myself');
-
-    // 16. 简历图片流程需要从招呼语弹窗里定位“继续沟通”，用于进入聊天页补发图片。
+    // 15. 简历图片流程需要从招呼语弹窗里定位“继续沟通”，用于进入聊天页补发图片。
     clearStage();
     popup = render(`
       <div class="boss-popup__wrapper" role="dialog">

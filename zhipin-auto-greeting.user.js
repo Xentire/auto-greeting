@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.3.4
+// @version      0.3.5
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -44,7 +44,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.3.4',
+    version: '0.3.5',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -2636,7 +2636,7 @@
           <header class="za-header">
             <div class="za-header-title">
               <strong>BOSS自动沟通</strong>
-              <span class="za-subtitle">岗位问候自动化</span>
+              <span class="za-subtitle">岗位问候自动化 · v${APP.version}</span>
             </div>
             <div class="za-header-actions">
               <button class="za-feature-button" type="button" data-action="toggleFeaturePanel" aria-expanded="false" title="板块管理">
@@ -2749,7 +2749,7 @@
               <div class="za-hint za-image-result" data-role="resumeImageResult" hidden></div>
               <label class="za-label">图片后追加一句话（留空则只发图片）</label>
               <textarea data-field="resumeImageFollowUpText" rows="2" placeholder="支持 {jobName}、{company} 等占位符，例如：简历已附上，期待您的回复～"></textarea>
-              <p class="za-hint">招呼语发送成功后会立即把图片补发到当前聊天窗口，再按 Enter 发送追加文本；图片只保存在本机浏览器 IndexedDB。若页面提示“对方回复后才能发送”，图片会自动跳过并记录日志，不影响打招呼本身。</p>
+              <p class="za-hint">开启后脚本不再发送打招呼文本（点击沟通时 BOSS 已自动发送招呼语），只发送一张图片和下方追加语句；图片只保存在本机浏览器 IndexedDB。若平台限制发图，会在面板显示原因，不影响已发出的招呼语。</p>
             </div>
           </section>
 
@@ -4413,6 +4413,16 @@
   const GreetingService = {
     // 根据当前配置解析最终问候语，并走统一发送流程。
     async sendCurrent(job) {
+      // 开启简历图片时不再解析/发送问候语：BOSS 点击沟通会自动发招呼语，重复发送会造成两条招呼。
+      if (config.resumeImageEnabled) {
+        await waitForChatReady(job);
+        await ResumeImageService.sendAfterGreeting(job);
+        return {
+          messageType: 'platformGreeting',
+          messagePreview: 'BOSS 已自动发送招呼语，脚本仅补发简历图片',
+        };
+      }
+
       const resolved = config.greetingMode === 'fastReply'
         ? await this.resolveFastReplyText(job)
         : {
@@ -4474,27 +4484,18 @@
       const finalText = normalizeMessageText(text);
       if (!finalText) throw new Error('问候语文本为空');
 
-      // 平台已自动发送过招呼语（或本轮是图片-only 恢复）时，绝不能再注入文本，只补图片。
-      const runState = RunState.load();
-      if (runState && (runState.imageOnly || runState.platformGreetingSent)) {
+      // 开启简历图片后，脚本不再注入问候语：点击沟通时 BOSS 已经自动发过招呼语，
+      // 这里只补一张图片和追加文本，行为固定、不依赖弹窗或 DOM 识别。
+      if (config.resumeImageEnabled) {
+        await waitForChatReady(job);
         await ResumeImageService.sendAfterGreeting(job);
         return {
           messageType: 'platformGreeting',
-          messagePreview: 'BOSS 已自动发送招呼语',
+          messagePreview: 'BOSS 已自动发送招呼语，脚本仅补发简历图片',
         };
       }
 
       await waitForChatReady(job);
-
-      // 聊天记录里已经有自己发出的消息（通常是 BOSS 自动招呼语）时只补图片，避免重复打招呼。
-      if (hasExistingOutgoingChatMessage() || conversationContainsText(finalText)) {
-        RunState.patch({ platformGreetingSent: true });
-        await ResumeImageService.sendAfterGreeting(job);
-        return {
-          messageType: 'platformGreeting',
-          messagePreview: 'BOSS 已自动发送招呼语',
-        };
-      }
 
       const beforeSend = await sendChatTextByEnter(finalText);
       await waitForMessageSent(finalText, beforeSend);
@@ -7224,18 +7225,6 @@
     return inputs.find((input) => input.closest('.chat-op, .chat-editor, [class*="chat-op"], [class*="chat-editor"], [class*="toolbar"]')) || inputs[0];
   }
 
-  // 查找聊天编辑区里“待发送”的图片预览；有预览才需要点击发送按钮。
-  function findChatImagePreview() {
-    const globalPreviews = Array.from(document.querySelectorAll('img[src^="blob:"], img[src^="data:image"]'))
-      .filter((element) => !isOwnUiElement(element) && isVisible(element));
-    if (globalPreviews.length) return globalPreviews[0];
-
-    const editor = document.querySelector('.chat-editor, .chat-op, [class*="chat-editor"], [class*="chat-op"]');
-    if (!editor) return null;
-    return Array.from(editor.querySelectorAll('img'))
-      .find((element) => !isOwnUiElement(element) && isVisible(element)) || null;
-  }
-
   // 等待图片上传入口；页面没有直接渲染 file input 时，先点开“图片”按钮再等待。
   async function waitForChatImageFileInput() {
     const existing = findChatImageFileInput();
@@ -7366,32 +7355,16 @@
       pollInterval: 300,
     };
 
-    // 先等页面自动发送；成功就不会再点击发送按钮。
+    // 只等待页面自动发送图片，绝不点击发送按钮：BOSS 选择文件后会自行上传发送，
+    // 再点一次会把同一张图发两遍。
     try {
-      await waitFor(() => (countNewConversationImages(beforeImages) > 0 ? true : null), 4000, '简历图片自动发送', watchOptions);
+      await waitFor(() => (countNewConversationImages(beforeImages) > 0 ? true : null), Math.min(getChatWaitTimeout(), 10), '简历图片发送确认', watchOptions);
       return true;
     } catch (_) {}
 
     const dialog = inspectBossPlatformDialog({ dismissSoft: true });
     if (dialog && dialog.kind === 'hard_limit') {
       throw createPauseError(formatBossDialogPauseMessage(dialog));
-    }
-
-    // 只有检测到待发送的图片预览时才点发送；图片已自动发出后再点一次会造成重复发送。
-    const preview = findChatImagePreview();
-    if (preview) {
-      const sendButton = findSendButton();
-      if (sendButton) clickNative(sendButton);
-      try {
-        await waitFor(() => (countNewConversationImages(beforeImages) > 0 ? true : null), Math.min(getChatWaitTimeout(), 6), '简历图片发送确认', watchOptions);
-        return true;
-      } catch (_) {}
-    } else {
-      // 没有预览时再给自动发送留一点时间，但不主动点击发送按钮。
-      try {
-        await waitFor(() => (countNewConversationImages(beforeImages) > 0 ? true : null), 4000, '简历图片发送确认', watchOptions);
-        return true;
-      } catch (_) {}
     }
 
     // 超时后再确认一次平台限制弹窗：硬限制需要暂停，软提醒已被 dismissSoft 处理。
@@ -7827,25 +7800,6 @@
     ].join(','))).filter((element) => !isOwnUiElement(element) && isVisible(element));
 
     return normalizeText(roots.map(cloneConversationText).join(' '));
-  }
-
-  // 判断会话里是否已经有一条自己发出的消息：BOSS 自动招呼语通常在脚本注入前就已经存在。
-  function hasExistingOutgoingChatMessage() {
-    const selectors = [
-      '.chat-message .item-myself',
-      '.chat-record .item-myself',
-      '.item-myself',
-      '.message-myself',
-      '.chat-message-self',
-    ];
-    return Array.from(document.querySelectorAll(selectors.join(',')))
-      .some((element) => !isOwnUiElement(element) && isVisible(element) && normalizeText(element.innerText || element.textContent || '').length > 0);
-  }
-
-  // 判断会话文本里是否已经包含目标问候语，防止平台自动发送后再注入一次相同文本。
-  function conversationContainsText(text) {
-    const token = normalizeText(text).slice(0, 24);
-    return Boolean(token && normalizeText(getCurrentConversationText()).includes(token));
   }
 
   // 克隆聊天区域后删除输入框/按钮/脚本 UI，再提取用于发送确认的纯文本。
@@ -11005,7 +10959,6 @@
       findChatImageFileInput,
       getConversationImageList,
       countNewConversationImages,
-      hasExistingOutgoingChatMessage,
       dataUrlToFile,
       normalizeImageFileName,
       formatFileSize,
