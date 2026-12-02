@@ -252,6 +252,21 @@
     assert('关键词按中文逗号切分', keywords.length === 3 && keywords[0] === 'Java', JSON.stringify(keywords));
     assert('关键词不区分大小写', api.jobKeywordMatches('Java Spring AI应用', ['java', 'AI应用'], 'all') === true, 'java/AI应用');
     assert('关键词任一命中模式', api.jobKeywordMatches('Python 后端', ['java', 'python'], 'any') === true && api.jobKeywordMatches('Go 后端', ['java', 'python'], 'any') === false, 'any');
+
+    // 15. 简历图片流程需要从招呼语弹窗里定位“继续沟通”，用于进入聊天页补发图片。
+    clearStage();
+    popup = render(`
+      <div class="boss-popup__wrapper" role="dialog">
+        <div class="boss-popup__title">已向BOSS发送消息</div>
+        <div class="boss-popup__footer">
+          <button type="button" class="btn btn-outline">留在本页</button>
+          <button type="button" class="btn btn-primary">继续沟通</button>
+        </div>
+      </div>
+    `);
+    const greetingDialog = api.findBossPlatformDialog();
+    const continueButton = api.findGreetingSentContinueButton(greetingDialog);
+    assert('图片补发定位继续沟通', continueButton && api.getDialogButtonLabel(continueButton) === '继续沟通', continueButton && api.getDialogButtonLabel(continueButton));
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.3.1
+// @version      0.3.2
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -44,7 +44,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.3.1',
+    version: '0.3.2',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -2739,6 +2739,7 @@
               <div class="za-image-preview" data-role="resumeImagePreviewWrap" hidden>
                 <img data-role="resumeImagePreview" alt="简历图片预览">
               </div>
+              <div class="za-hint za-image-result" data-role="resumeImageResult" hidden></div>
               <label class="za-label">图片后追加一句话（留空则只发图片）</label>
               <textarea data-field="resumeImageFollowUpText" rows="2" placeholder="支持 {jobName}、{company} 等占位符，例如：简历已附上，期待您的回复～"></textarea>
               <p class="za-hint">招呼语发送成功后会立即把图片补发到当前聊天窗口，再按 Enter 发送追加文本；图片只保存在本机浏览器 IndexedDB。若页面提示“对方回复后才能发送”，图片会自动跳过并记录日志，不影响打招呼本身。</p>
@@ -2935,6 +2936,7 @@
         resumeImageStatus: root.querySelector('[data-role="resumeImageStatus"]'),
         resumeImagePreviewWrap: root.querySelector('[data-role="resumeImagePreviewWrap"]'),
         resumeImagePreview: root.querySelector('[data-role="resumeImagePreview"]'),
+        resumeImageResult: root.querySelector('[data-role="resumeImageResult"]'),
         debugLogEnabled: root.querySelector('[data-role="debugLogEnabled"]'),
         debugLogStatus: root.querySelector('[data-role="debugLogStatus"]'),
         listViewport: root.querySelector('[data-role="listViewport"]'),
@@ -3036,6 +3038,15 @@
       if (runtime.ui.resumeImagePreviewWrap) {
         runtime.ui.resumeImagePreviewWrap.hidden = !valid;
       }
+    },
+
+    // 在面板上保留最近一次图片发送结果，失败时用户不用开调试模式也能看到原因。
+    renderResumeImageResult(ok, message) {
+      const element = runtime.ui && runtime.ui.resumeImageResult;
+      if (!element) return;
+      element.hidden = false;
+      element.dataset.state = ok ? 'ok' : 'warn';
+      element.textContent = `上次图片发送：${ok ? '成功' : '未发送'}${message ? `（${message}）` : ''}`;
     },
 
     // 处理用户选择简历图片：读成 dataURL 存入 IndexedDB，并自动开启发送开关。
@@ -4298,6 +4309,7 @@
       const asset = await this.loadAsset();
       if (!asset || !asset.dataUrl) {
         logDebugEvent('resume_image_missing', { job: summarizeJobForDebug(job) }, 'warn');
+        UI.renderResumeImageResult(false, '还没有选择简历图片');
         return { skipped: 'missing' };
       }
 
@@ -4310,16 +4322,20 @@
           fileSize: asset.size,
           followUpSent,
         });
+        UI.renderResumeImageResult(true, followUpSent ? '图片和追加文本已发送' : '图片已发送');
         return { sent: true, followUpSent };
       } catch (error) {
         // 平台硬限制需要暂停脚本，其余失败（例如对方未回复不可发图）交给外层继续跑。
         if (error && error.zhipinAutoPause) throw error;
+        const message = error && error.message || String(error);
+        console.warn('[ZhipinAuto] 简历图片发送失败：', message, error);
         logDebugEvent('resume_image_error', {
-          message: error && error.message || String(error),
+          message,
           job: summarizeJobForDebug(job),
           fileName: asset.name,
         }, 'warn');
-        return { error: error && error.message || String(error) };
+        UI.renderResumeImageResult(false, message);
+        return { error: message };
       }
     },
 
@@ -4515,6 +4531,8 @@
         listSnapshot: createJobListSnapshot(),
         chatOpenRetryCount: 0,
         listRefreshCount: 0,
+        lastRefreshSentCount: null,
+        refreshNoProgressCount: 0,
         startedAt: nowIso(),
       });
 
@@ -4964,12 +4982,21 @@
     // 同时覆盖 SPA 跳转和完整文档导航；pagehide 会在 BFCache 冻结计时器前完成清理。
     // 点击沟通后若出现沟通次数提醒弹窗，会先点确定，避免一直等到聊天页超时。
     watchChatPageTransition(job) {
+      // 开启简历图片补发时不能提前点“留在本页”，否则会错过进入聊天页补发图片的机会。
+      const imageFlowEnabled = Boolean(config.resumeImageEnabled);
       waitFor(() => {
-        const dialog = inspectBossPlatformDialog({ dismissSoft: true });
+        const dialog = imageFlowEnabled
+          ? findBossPlatformDialog()
+          : inspectBossPlatformDialog({ dismissSoft: true });
         if (dialog && dialog.kind === 'hard_limit') {
           throw createPauseError(formatBossDialogPauseMessage(dialog));
         }
-        // 弹窗已点“留在本页”，本轮不会进入聊天页，直接结束等待交给收尾逻辑。
+        // 图片模式下由这里统一处理软提醒，避免 find 不点击导致弹窗残留。
+        if (imageFlowEnabled && dialog && dialog.kind === 'soft_reminder') {
+          inspectBossPlatformDialog({ dismissSoft: true });
+          return null;
+        }
+        // 未开启图片时弹窗已被点了“留在本页”；开启图片时保留弹窗继续走补发流程。
         if (dialog && dialog.kind === 'greeting_sent') {
           return { type: 'greeting-sent', dialog };
         }
@@ -4992,7 +5019,11 @@
           runState: RunState.load(),
         });
         if (greetingSent) {
-          this.handlePlatformGreeting(transition.dialog, job, 'greeting-sent');
+          if (config.resumeImageEnabled) {
+            this.handlePlatformGreetingWithImage(transition.dialog, job, 'greeting-sent');
+          } else {
+            this.handlePlatformGreeting(transition.dialog, job, 'greeting-sent');
+          }
           return;
         }
         if (transition !== 'same-page' || !isChatPage()) return;
@@ -5096,6 +5127,14 @@
         });
         UI.setStatus(`聊天页发送中：${pendingJob.jobName || '未知岗位'}`, 'info');
 
+        // 平台已经自动发送过招呼语，本轮只补发简历图片和追加文本，绝不能再注入问候语。
+        if (state.imageOnly) {
+          UI.setStatus(`正在补发简历图片：${pendingJob.jobName || '未知岗位'}`, 'info');
+          await ResumeImageService.sendAfterGreeting(pendingJob);
+          await this.finishPlatformGreeting(state, pendingJob, 'image-only', '已补发简历图片，正在返回岗位列表...');
+          return;
+        }
+
         // 进入聊天发送前先消掉可能残留的沟通提醒弹窗，避免输入框等待被挡住。
         const dialog = inspectBossPlatformDialog({ dismissSoft: true });
         if (dialog && dialog.kind === 'hard_limit') {
@@ -5174,32 +5213,6 @@
       }
 
       const pendingJob = jobHint || revivePendingJob(state);
-      const record = await Database.saveJobRecord(pendingJob, {
-        status: 'sent',
-        sentAt: nowIso(),
-        messageType: 'platformGreeting',
-        messagePreview: 'BOSS 已自动发送招呼语',
-        chatButtonText: state.chatButtonText,
-        pageUrl: location.href,
-      });
-      UI.upsertGreetedRecord(record);
-
-      const nextDelaySeconds = randomDelaySeconds(config.delayMin, config.delayMax);
-      RunState.patch(buildProcessedJobPatch(state, pendingJob, null, {
-        phase: 'returning',
-        sentCount: Number(state.sentCount || 0) + 1,
-        pendingJob: null,
-        pendingJobKey: '',
-        pendingRawJob: null,
-        returnAttempts: 0,
-        returnStartedAt: Date.now(),
-        chatOpenRetryCount: 0,
-        nextRunAt: Date.now() + nextDelaySeconds * 1000,
-        nextDelaySeconds,
-      }));
-
-      await UI.refreshGreetedList({ scrollTop: true });
-      UI.setStatus('BOSS 已自动发送招呼语，已留在本页并继续下一个岗位', 'ok');
       logDebugEvent('platform_greeting_handled', {
         reason,
         pendingJob: summarizeJobForDebug(pendingJob),
@@ -5208,7 +5221,130 @@
           text: summarizeLongText(dialog.text),
         },
       });
-      await this.completeReturnToList(RunState.load(), reason || 'greeting-sent');
+      const statusMessage = config.resumeImageEnabled
+        ? 'BOSS 已自动发送招呼语（未进入聊天页，简历图片未补发）'
+        : 'BOSS 已自动发送招呼语，已留在本页并继续下一个岗位';
+      if (config.resumeImageEnabled) {
+        console.warn('[ZhipinAuto] BOSS 自动发送招呼语后停留在列表页，未进入聊天，简历图片未补发');
+        UI.renderResumeImageResult(false, '未进入聊天页');
+      }
+      await this.finishPlatformGreeting(state, pendingJob, reason || 'greeting-sent', statusMessage);
+    },
+
+    // 平台招呼语已经发送后的统一收尾：写 sent 记录、推进游标、返回岗位列表。
+    async finishPlatformGreeting(state, pendingJob, reason, statusMessage) {
+      const currentState = state || RunState.load() || {};
+      const record = await Database.saveJobRecord(pendingJob, {
+        status: 'sent',
+        sentAt: nowIso(),
+        messageType: 'platformGreeting',
+        messagePreview: 'BOSS 已自动发送招呼语',
+        chatButtonText: currentState.chatButtonText,
+        pageUrl: location.href,
+      });
+      UI.upsertGreetedRecord(record);
+
+      const nextDelaySeconds = randomDelaySeconds(config.delayMin, config.delayMax);
+      RunState.patch(buildProcessedJobPatch(currentState, pendingJob, null, {
+        phase: 'returning',
+        sentCount: Number(currentState.sentCount || 0) + 1,
+        pendingJob: null,
+        pendingJobKey: '',
+        pendingRawJob: null,
+        returnAttempts: 0,
+        returnStartedAt: Date.now(),
+        chatOpenRetryCount: 0,
+        nextRunAt: Date.now() + nextDelaySeconds * 1000,
+        nextDelaySeconds,
+        // 清除只补图片标记，避免下一轮恢复时误走图片流程。
+        imageOnly: false,
+      }));
+
+      await UI.refreshGreetedList({ scrollTop: true });
+      UI.setStatus(statusMessage || '发送完成，正在返回岗位列表...', 'ok');
+      await this.completeReturnToList(RunState.load(), reason || 'platform-greeting');
+    },
+
+    // BOSS 已自动发送招呼语且开启了简历图片时，点“继续沟通”进入聊天页只补发图片和追加文本。
+    // 进入聊天页后通过 RunState.imageOnly 标记，保证恢复流程不会重复发送问候语。
+    async handlePlatformGreetingWithImage(dialog, jobHint, reason) {
+      runtime.automationLoopActive = false;
+      const state = RunState.load();
+      if (!state || !state.active || state.phase !== 'chat' || !state.pendingJob) {
+        logDebugEvent('platform_greeting_ignored', { reason, state, cause: 'image_flow' }, 'warn');
+        return;
+      }
+
+      const pendingJob = jobHint || revivePendingJob(state);
+      const continueButton = findGreetingSentContinueButton(dialog);
+      const asset = await ResumeImageService.loadAsset().catch(() => null);
+      // 聊天页可能已经在弹窗背后打开；没有“继续沟通”按钮时也可以直接补发。
+      const alreadyInChat = isChatPage();
+
+      if ((!continueButton && !alreadyInChat) || !asset || !asset.dataUrl) {
+        // 无法进入聊天页或没有图片时退回原逻辑：留在列表页记录已发送。
+        logDebugEvent('resume_image_platform_greeting_fallback', {
+          reason,
+          hasContinueButton: Boolean(continueButton),
+          alreadyInChat,
+          hasAsset: Boolean(asset && asset.dataUrl),
+          job: summarizeJobForDebug(pendingJob),
+        }, 'warn');
+        UI.renderResumeImageResult(false, '平台招呼语已发出，但未进入聊天页');
+        await this.completePlatformGreeting(dialog, pendingJob, reason + '-image-fallback');
+        return;
+      }
+
+      try {
+        // 先标记 imageOnly，聊天页（含整页刷新后的恢复流程）只补图片，不再发问候语。
+        RunState.patch({ imageOnly: true });
+
+        if (continueButton) {
+          clickElement(continueButton);
+          logDebugEvent('resume_image_enter_chat', {
+            reason,
+            job: summarizeJobForDebug(pendingJob),
+          });
+
+          const transition = await waitFor(() => (isChatPage() ? 'chat' : null), getChatWaitTimeout(), '聊天页跳转（补发图片）', {
+            observerRoot: getPageObserverRoot(),
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['class', 'style', 'hidden'],
+            pollInterval: 200,
+            resolveOnPageHide: true,
+            pageHideResult: 'pagehide',
+          }).catch(() => null);
+
+          if (transition === 'pagehide') {
+            // 完整文档导航时交给新页面的 resumeIfNeeded 读取 imageOnly 继续补发。
+            return;
+          }
+
+          if (transition !== 'chat') {
+            RunState.patch({ imageOnly: false });
+            UI.renderResumeImageResult(false, '点击继续沟通后未进入聊天页');
+            await this.finishPlatformGreeting(RunState.load() || state, pendingJob, reason + '-no-chat', 'BOSS 已自动发送招呼语（未能进入聊天页补发图片）');
+            return;
+          }
+        }
+
+        UI.setStatus('BOSS 已发送招呼语，正在补发简历图片...', 'info');
+        await ResumeImageService.sendAfterGreeting(pendingJob);
+        await this.finishPlatformGreeting(RunState.load() || state, pendingJob, 'image-only', '已补发简历图片，正在返回岗位列表...');
+      } catch (error) {
+        if (error && error.zhipinAutoPause) {
+          this.pause(error.message || '已暂停');
+          return;
+        }
+        console.warn('[ZhipinAuto] 平台招呼语后补发图片失败', error);
+        try {
+          await this.finishPlatformGreeting(RunState.load() || state, pendingJob, reason + '-image-error', 'BOSS 已发送招呼语（图片补发失败，已记录）');
+        } catch (finishError) {
+          this.fatal(finishError.message || String(finishError));
+        }
+      }
     },
 
     // 发送时如果聊天输入框渲染超时，可返回列表重新点击同一岗位进行有限重试。
@@ -5481,6 +5617,22 @@
         return false;
       }
 
+      // 上一轮刷新后没有新增任何发送，说明当前筛选条件下已经没有可投岗位，继续刷新只会空转。
+      const sentCount = Number(state.sentCount || 0);
+      const lastRefreshSentCount = state.lastRefreshSentCount == null ? null : Number(state.lastRefreshSentCount);
+      const refreshNoProgressCount = lastRefreshSentCount !== null && sentCount <= lastRefreshSentCount
+        ? Number(state.refreshNoProgressCount || 0) + 1
+        : 0;
+      if (refreshNoProgressCount >= 1) {
+        UI.setStatus('刷新后仍没有新的符合条件岗位，已停止（可调整筛选后重新开始）', 'warn');
+        logDebugEvent('list_refresh_no_progress', {
+          sentCount,
+          lastRefreshSentCount,
+          processedCount: Array.isArray(state.processedKeys) ? state.processedKeys.length : 0,
+        }, 'warn');
+        return false;
+      }
+
       const nextCount = refreshCount + 1;
       const limitLabel = maxRefresh > 0 ? `${nextCount}/${maxRefresh}` : String(nextCount);
       UI.setStatus(`当前列表已处理完，正在刷新页面继续（${limitLabel}）...`, 'warn');
@@ -5496,6 +5648,9 @@
         active: true,
         phase: 'list',
         listRefreshCount: nextCount,
+        // 记录本轮刷新前的发送数，下一次列表耗尽时用于判断刷新是否真的带来新岗位。
+        lastRefreshSentCount: sentCount,
+        refreshNoProgressCount,
         processedKeys: [],
         scanPhase: 'seeking_top',
         scanNoProgressCount: 0,
@@ -7038,7 +7193,8 @@
         element.className,
       ].join(' '));
       if (/常用语|表情|emoji|expression|dict/i.test(label)) return false;
-      return /图片|照片|image|photo|picture/i.test(label);
+      // pic/upload/附件 覆盖 BOSS 常见的图标 class 命名，避免只认 image/photo。
+      return /图片|照片|附件|image|photo|picture|pic\b|upload/i.test(label);
     }) || null;
   }
 
@@ -7268,6 +7424,15 @@
       buttons.find((button) => /关闭|close/i.test(normalizeText(button.getAttribute('aria-label') || button.getAttribute('title') || ''))) ||
       findDialogCloseControl(root) ||
       buttons.find((button) => dismiss.test(getDialogButtonLabel(button)));
+  }
+
+  // 开启简历图片补发时，需要在“已向BOSS发送消息”弹窗里点“继续沟通”进入聊天页。
+  function findGreetingSentContinueButton(dialog) {
+    const root = dialog && dialog.root;
+    const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+    const buttons = Array.from(scope.querySelectorAll('button, a, [role="button"], .btn, [class*="btn"], [class*="button"]'))
+      .filter((element) => !isOwnUiElement(element) && isVisible(element));
+    return buttons.find((button) => /^继续沟通$/.test(getDialogButtonLabel(button))) || null;
   }
 
   // 识别 BOSS 沟通相关平台弹窗（温馨提示 / 次数用尽 / 已向BOSS发送消息等），排除脚本自己的确认框。
@@ -8932,6 +9097,10 @@
       if (keywords.length) {
         const text = getJobKeywordSearchText(job);
         if (!jobKeywordMatches(text, keywords, config.jobKeywordMatchMode)) {
+          // JD 没抓到时不按关键词淘汰，避免详情接口偶发失败导致大量岗位被误杀。
+          if (!normalizeText(job && job.postDescription)) {
+            return { ok: true, keywordUnknown: true };
+          }
           return { ok: false, type: 'keyword', message: `未命中关键词：${keywords.join('，')}` };
         }
       }
@@ -10562,6 +10731,12 @@
         object-fit: contain;
         background: #fff;
       }
+      #zhipin-auto-greeting-root .za-image-result[data-state="ok"] {
+        color: #0f766e;
+      }
+      #zhipin-auto-greeting-root .za-image-result[data-state="warn"] {
+        color: #b45309;
+      }
       #zhipin-auto-greeting-root input[type="checkbox"],
       #zhipin-auto-greeting-root input[type="radio"] {
         width: 16px;
@@ -10681,6 +10856,7 @@
       findBossPlatformDialog,
       inspectBossPlatformDialog,
       getDialogButtonLabel,
+      findGreetingSentContinueButton,
       // 简历图片 DOM 工具：仅供测试页验证上传入口定位和图片消息识别。
       findChatImageFileInput,
       getConversationImageList,
