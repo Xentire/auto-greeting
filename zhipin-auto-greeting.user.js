@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.3.2
+// @version      0.3.3
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -44,7 +44,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.3.2',
+    version: '0.3.3',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -137,6 +137,10 @@
     maxListRefresh: 5,
     delayMin: 4,
     delayMax: 8,
+    // 随机长休息：按概率在两次沟通之间插入一段更长的停顿，降低固定节奏特征。
+    randomBreakChance: 10,
+    randomBreakMin: 20,
+    randomBreakMax: 60,
     waitTimeout: 5,
     chatOpenRetries: 2,
     maxCount: 0,
@@ -287,6 +291,9 @@
     next.jobFilterScaleValues = normalizeJobFilterSelection(next.jobFilterScaleValues, JOB_FILTER_SCALE_OPTIONS);
     next.jobKeywordFilterText = normalizeText(next.jobKeywordFilterText);
     next.jobKeywordMatchMode = next.jobKeywordMatchMode === 'all' ? 'all' : 'any';
+    next.randomBreakChance = Math.max(0, Math.min(100, Number(next.randomBreakChance) || 0));
+    next.randomBreakMin = Math.max(1, Number(next.randomBreakMin) || DEFAULT_CONFIG.randomBreakMin);
+    next.randomBreakMax = Math.max(next.randomBreakMin, Number(next.randomBreakMax) || DEFAULT_CONFIG.randomBreakMax);
     next.resumeImageEnabled = Boolean(next.resumeImageEnabled);
     // 追加文本保留换行，避免和公司名归一化共用会压平换行的 normalizeText。
     next.resumeImageFollowUpText = normalizeMessageText(next.resumeImageFollowUpText);
@@ -2753,13 +2760,17 @@
             <label class="za-check"><input data-field="ignoreListRefresh" type="checkbox"> 无视列表刷新</label>
             <label class="za-check"><input data-field="autoRefreshOnExhausted" type="checkbox"> 列表耗尽后自动刷新</label>
             <div class="za-grid-2">
-              <label>最小间隔(秒)<input data-field="delayMin" type="number" min="1" step="1"></label>
-              <label>最大间隔(秒)<input data-field="delayMax" type="number" min="1" step="1"></label>
+              <label>最小间隔(秒)<input data-field="delayMin" type="number" min="1" step="0.5" title="支持小数，如 3.5"></label>
+              <label>最大间隔(秒)<input data-field="delayMax" type="number" min="1" step="0.5" title="支持小数，如 7.5"></label>
               <label>等待上限(秒)<input data-field="waitTimeout" type="number" min="2" step="1"></label>
               <label>聊天重试次数<input data-field="chatOpenRetries" type="number" min="0" step="1"></label>
               <label>最大沟通数<input data-field="maxCount" type="number" min="0" step="1"></label>
               <label>列表刷新上限<input data-field="maxListRefresh" type="number" min="0" step="1" title="当前列表耗尽后最多整页刷新次数，0 表示不限制"></label>
+              <label>长休息概率(%)<input data-field="randomBreakChance" type="number" min="0" max="100" step="1" title="每次沟通后按概率插入一次较长停顿，0 表示关闭"></label>
+              <label>长休息最小(秒)<input data-field="randomBreakMin" type="number" min="1" step="1"></label>
+              <label>长休息最大(秒)<input data-field="randomBreakMax" type="number" min="1" step="1"></label>
             </div>
+            <p class="za-hint">间隔会在最小/最大之间取小数随机值；长休息按概率插入一段更长停顿，避免固定节奏。</p>
           </section>
 
           <section class="za-section" data-feature-section="jobFilter">
@@ -4306,16 +4317,33 @@
     async sendAfterGreeting(job) {
       if (!config.resumeImageEnabled) return null;
 
-      const asset = await this.loadAsset();
-      if (!asset || !asset.dataUrl) {
-        logDebugEvent('resume_image_missing', { job: summarizeJobForDebug(job) }, 'warn');
-        UI.renderResumeImageResult(false, '还没有选择简历图片');
-        return { skipped: 'missing' };
+      // 同一岗位的图片发送做跨页面去重：列表页和聊天页恢复流程可能同时补发。
+      const jobKey = getResumeImageJobKey(job);
+      const runState = RunState.load() || {};
+      if (runState.resumeImageSendingKey && runState.resumeImageSendingKey === jobKey) {
+        return { skipped: 'sending' };
+      }
+      const sentKeys = Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [];
+      if (sentKeys.includes(jobKey)) {
+        UI.renderResumeImageResult(true, '本岗位已发过，跳过重复发送');
+        return { skipped: 'duplicate' };
       }
 
+      // 先占锁再异步发送，避免两个流程同时给同一岗位发两次图片。
+      RunState.patch({ resumeImageSendingKey: jobKey });
       try {
+        const asset = await this.loadAsset();
+        if (!asset || !asset.dataUrl) {
+          logDebugEvent('resume_image_missing', { job: summarizeJobForDebug(job) }, 'warn');
+          UI.renderResumeImageResult(false, '还没有选择简历图片');
+          return { skipped: 'missing' };
+        }
+
         await this.sendImageMessage(asset);
         const followUpSent = await this.sendFollowUpText(job);
+        RunState.patch({
+          resumeImageSentKeys: sentKeys.concat(jobKey).slice(-50),
+        });
         logDebugEvent('resume_image_sent', {
           job: summarizeJobForDebug(job),
           fileName: asset.name,
@@ -4332,10 +4360,11 @@
         logDebugEvent('resume_image_error', {
           message,
           job: summarizeJobForDebug(job),
-          fileName: asset.name,
         }, 'warn');
         UI.renderResumeImageResult(false, message);
         return { error: message };
+      } finally {
+        RunState.patch({ resumeImageSendingKey: '' });
       }
     },
 
@@ -4445,6 +4474,16 @@
       const finalText = normalizeMessageText(text);
       if (!finalText) throw new Error('问候语文本为空');
 
+      // 平台已自动发送过招呼语（或本轮是图片-only 恢复）时，绝不能再注入文本，只补图片。
+      const runState = RunState.load();
+      if (runState && (runState.imageOnly || runState.platformGreetingSent)) {
+        await ResumeImageService.sendAfterGreeting(job);
+        return {
+          messageType: 'platformGreeting',
+          messagePreview: 'BOSS 已自动发送招呼语',
+        };
+      }
+
       await waitForChatReady(job);
       const beforeSend = await sendChatTextByEnter(finalText);
       await waitForMessageSent(finalText, beforeSend);
@@ -4533,6 +4572,11 @@
         listRefreshCount: 0,
         lastRefreshSentCount: null,
         refreshNoProgressCount: 0,
+        // 跨页面防重复标记：平台招呼语标记和简历图片发送锁，避免重复打招呼/重复发图。
+        platformGreetingSent: false,
+        imageOnly: false,
+        resumeImageSentKeys: [],
+        resumeImageSendingKey: '',
         startedAt: nowIso(),
       });
 
@@ -4642,8 +4686,9 @@
             break;
           }
 
-          const waitMs = randomDelayMs(config.delayMin, config.delayMax);
-          await waitWithStatusCountdown(Date.now() + waitMs, (remainingSeconds) => `等待 ${remainingSeconds} 秒后继续...`);
+          // 这里只发生在跳过/过滤后的下一次扫描，中间没有真实沟通，用短抖动即可，避免空等拖慢筛选。
+          const waitMs = 250 + Math.round(Math.random() * 650);
+          await sleep(waitMs);
         }
       } catch (error) {
         this.fatal(error.message || String(error));
@@ -4957,6 +5002,9 @@
         pendingJobKey: scanKey,
         pendingRawJob: job.rawJob || null,
         chatButtonText: buttonText,
+        // 每个新岗位开始时清空上一轮的防重复标记。
+        platformGreetingSent: false,
+        imageOnly: false,
         listUrl: fixedListUrl,
         listFilterSignature: currentListState.listFilterSignature || makeJobListFilterSignature(fixedListUrl),
         listScrollTop: listPosition.listScrollTop,
@@ -4998,6 +5046,8 @@
         }
         // 未开启图片时弹窗已被点了“留在本页”；开启图片时保留弹窗继续走补发流程。
         if (dialog && dialog.kind === 'greeting_sent') {
+          // 只要检测到平台已发招呼语，就先落盘标记，防止后续聊天页恢复流程再发一次文本。
+          RunState.patch({ platformGreetingSent: true });
           return { type: 'greeting-sent', dialog };
         }
         return isChatPage() ? 'same-page' : null;
@@ -5128,10 +5178,12 @@
         UI.setStatus(`聊天页发送中：${pendingJob.jobName || '未知岗位'}`, 'info');
 
         // 平台已经自动发送过招呼语，本轮只补发简历图片和追加文本，绝不能再注入问候语。
-        if (state.imageOnly) {
+        // 恢复过程可能耗时，这里重新读取 RunState，确保拿到其他页面同步过来的标记。
+        const resumeState = RunState.load() || state;
+        if (resumeState.imageOnly || resumeState.platformGreetingSent) {
           UI.setStatus(`正在补发简历图片：${pendingJob.jobName || '未知岗位'}`, 'info');
           await ResumeImageService.sendAfterGreeting(pendingJob);
-          await this.finishPlatformGreeting(state, pendingJob, 'image-only', '已补发简历图片，正在返回岗位列表...');
+          await this.finishPlatformGreeting(resumeState, pendingJob, 'image-only', '已补发简历图片，正在返回岗位列表...');
           return;
         }
 
@@ -5142,6 +5194,7 @@
         }
         // 弹窗选择“留在本页”后 BOSS 已经发过招呼语，不能再进入发送流程。
         if (dialog && dialog.kind === 'greeting_sent') {
+          RunState.patch({ platformGreetingSent: true });
           await this.handlePlatformGreeting(dialog, pendingJob, 'continue-from-chat');
           return;
         }
@@ -5158,7 +5211,7 @@
         });
         UI.upsertGreetedRecord(sentRecord);
 
-        const nextDelaySeconds = randomDelaySeconds(config.delayMin, config.delayMax);
+        const nextDelaySeconds = nextAutomationDelaySeconds();
         RunState.patch(buildProcessedJobPatch(state, pendingJob, null, {
           phase: 'returning',
           sentCount: Number(state.sentCount || 0) + 1,
@@ -5170,6 +5223,8 @@
           chatOpenRetryCount: 0,
           nextRunAt: Date.now() + nextDelaySeconds * 1000,
           nextDelaySeconds,
+          imageOnly: false,
+          platformGreetingSent: false,
         }));
 
         await UI.refreshGreetedList({ scrollTop: true });
@@ -5244,7 +5299,7 @@
       });
       UI.upsertGreetedRecord(record);
 
-      const nextDelaySeconds = randomDelaySeconds(config.delayMin, config.delayMax);
+      const nextDelaySeconds = nextAutomationDelaySeconds();
       RunState.patch(buildProcessedJobPatch(currentState, pendingJob, null, {
         phase: 'returning',
         sentCount: Number(currentState.sentCount || 0) + 1,
@@ -5256,8 +5311,9 @@
         chatOpenRetryCount: 0,
         nextRunAt: Date.now() + nextDelaySeconds * 1000,
         nextDelaySeconds,
-        // 清除只补图片标记，避免下一轮恢复时误走图片流程。
+        // 清除本轮标记，避免下一轮恢复时误走图片流程或跳过正常打招呼。
         imageOnly: false,
+        platformGreetingSent: false,
       }));
 
       await UI.refreshGreetedList({ scrollTop: true });
@@ -5593,7 +5649,7 @@
       let nextRunAt = Number(state.nextRunAt || 0);
       let delaySeconds = Number(state.nextDelaySeconds || 0);
       if (!nextRunAt || nextRunAt <= Date.now()) {
-        delaySeconds = randomDelaySeconds(config.delayMin, config.delayMax);
+        delaySeconds = nextAutomationDelaySeconds();
         nextRunAt = Date.now() + delaySeconds * 1000;
         RunState.patch({ nextRunAt, nextDelaySeconds: delaySeconds });
       }
@@ -7331,6 +7387,16 @@
     return `${(size / 1024 / 1024).toFixed(1)}MB`;
   }
 
+  // 简历图片去重键：优先使用稳定岗位 ID，缺失时退回岗位名+公司。
+  function getResumeImageJobKey(job) {
+    return normalizeText([
+      job && job.jobKey,
+      job && job.id,
+      job && job.jobName,
+      job && job.company,
+    ].filter(Boolean).join('|')) || 'unknown';
+  }
+
   // 判断聊天页左侧会话列表是否渲染完成。
   function hasConversationList() {
     return Array.from(document.querySelectorAll('.user-list-content li, .user-list li, .chat-user li'))
@@ -7626,6 +7692,16 @@
       attributes: true,
       attributeFilter: ['class', 'style', 'hidden', 'contenteditable'],
     });
+
+    // 发送前最后确认一次平台弹窗：BOSS 可能刚自动发过招呼语，此时不能再注入文本。
+    const preSendDialog = inspectBossPlatformDialog({ dismissSoft: true });
+    if (preSendDialog && preSendDialog.kind === 'hard_limit') {
+      throw createPauseError(formatBossDialogPauseMessage(preSendDialog));
+    }
+    if (preSendDialog && preSendDialog.kind === 'greeting_sent') {
+      throw createGreetingSentError(preSendDialog);
+    }
+
     const snapshot = getSendVerificationSnapshot(messageText);
 
     // BOSS 聊天框是 contenteditable div。这里只负责写入草稿并触发 Enter，是否真的发出由后续聊天记录确认决定。
@@ -9197,6 +9273,17 @@
     if (min > max) return '最小间隔不能大于最大间隔';
     if (!Number.isFinite(wait) || wait < 2) return '等待上限不能小于 2 秒';
 
+    const breakChance = Number(config.randomBreakChance);
+    const breakMin = Number(config.randomBreakMin);
+    const breakMax = Number(config.randomBreakMax);
+    if (!Number.isFinite(breakChance) || breakChance < 0 || breakChance > 100) {
+      return '长休息概率必须在 0-100 之间';
+    }
+    if (!Number.isFinite(breakMin) || !Number.isFinite(breakMax) || breakMin < 1 || breakMax < 1) {
+      return '长休息时间必须是大于 0 的数字';
+    }
+    if (breakMin > breakMax) return '长休息最小时间不能大于最大时间';
+
     const maxListRefresh = Number(config.maxListRefresh);
     if (!Number.isFinite(maxListRefresh) || maxListRefresh < 0) {
       return '列表刷新上限不能小于 0';
@@ -9256,15 +9343,20 @@
   }
 
   // 生成两次沟通之间的随机等待毫秒数。
-  function randomDelayMs(minSeconds, maxSeconds) {
-    return randomDelaySeconds(minSeconds, maxSeconds) * 1000;
+  // 随机等待秒数：保留一位小数，避免整数秒形成过于固定的节奏。
+  function randomDelaySeconds(minSeconds, maxSeconds) {
+    const min = Math.max(1, Number(minSeconds || DEFAULT_CONFIG.delayMin));
+    const max = Math.max(min, Number(maxSeconds || DEFAULT_CONFIG.delayMax));
+    return Math.round((min + Math.random() * (max - min)) * 10) / 10;
   }
 
-  // 随机等待秒数，UI 状态里直接展示这个值。
-  function randomDelaySeconds(minSeconds, maxSeconds) {
-    const min = Math.max(1, Math.ceil(Number(minSeconds || DEFAULT_CONFIG.delayMin)));
-    const max = Math.max(min, Math.floor(Number(maxSeconds || DEFAULT_CONFIG.delayMax)));
-    return min + Math.floor(Math.random() * (max - min + 1));
+  // 下一次沟通前的等待：小概率插入长休息，模拟人看列表、临时离开的停顿。
+  function nextAutomationDelaySeconds() {
+    const chance = Math.max(0, Math.min(100, Number(config.randomBreakChance || 0)));
+    if (chance > 0 && Math.random() * 100 < chance) {
+      return randomDelaySeconds(config.randomBreakMin, config.randomBreakMax);
+    }
+    return randomDelaySeconds(config.delayMin, config.delayMax);
   }
 
   // 从 localStorage 中的 RunState 恢复 pendingJob，并补齐运行所需的派生字段。
