@@ -1,33 +1,133 @@
-# boss-auto-greeting
-基于篡改猴/油猴的boss直聘自动打招呼脚本
+# BOSS直聘自动沟通助手（个人版）
+
+基于篡改猴（Tampermonkey）的 BOSS 直聘自动投递脚本：按条件筛选岗位 → 自动点「沟通」→ 发招呼语 → 发一张本地简历图片 → 发一句追加文本 → 记录投递结果，然后回到列表继续下一个。
 
 > 本项目基于 [WindAndDream/boss-auto-greeting](https://github.com/WindAndDream/boss-auto-greeting) 二次开发，遵循 MIT 协议，原作者版权保留在 [LICENSE](./LICENSE) 中。
-> 当前版本在原有自动打招呼能力上增加了「打招呼后自动补发简历图片与追加文本」。
+> 在此基础上增加了岗位条件筛选、简历图片补发、配置记忆化和若干防重复机制。
+
+## 特性
+
+- **自动沟通**：列表页自动选岗位、点沟通、进聊天页发消息、返回列表继续。
+- **三步发送**：招呼语 → 一张简历图片 → 一句追加文本，顺序固定、不允许重复。
+- **岗位筛选**：薪资下限（月薪/日薪）、学历上限、工作经验、公司规模，以及岗位名/技能标签/JD 关键词（不区分大小写，支持任一/全部命中）。
+- **公司筛选/黑名单**、**Boss 活跃度筛选**、已沟通记录与 Excel 导出。
+- **节奏拟人**：支持小数随机间隔，并可设置概率触发的长休息。
+- **配置记忆**：升级脚本后自动带回上次的全部设置（见下文「数据与隐私」）。
+- **可选的调试日志**：面板内开关，用于排查「发重了 / 没发出去」。
 
 ## 安装
 
-任选一个链接安装（安装后由 Tampermonkey 按 `@version` 自动检查更新，默认每 24 小时一次）：
+1. 先安装 [Tampermonkey](https://www.tampermonkey.net/)（Chrome / Edge 桌面版）。
+2. 任选一个链接安装（安装后由 Tampermonkey 按 `@version` 自动检查更新，默认每 24 小时一次）：
 
-- jsDelivr（国内推荐）：<https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js>
-- GitHub raw：<https://raw.githubusercontent.com/Xentire/auto-greeting/main/zhipin-auto-greeting.user.js>
+   - jsDelivr（国内推荐）：<https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js>
+   - GitHub raw：<https://raw.githubusercontent.com/Xentire/auto-greeting/main/zhipin-auto-greeting.user.js>
 
-## 功能
-
-- 岗位列表自动选择岗位并发送常用语或自定义问候语。
-- 打招呼成功后可选自动补发**本地简历图片**（PNG/JPG/WEBP/GIF，≤5MB），并可再追加一句话；图片保存在浏览器 IndexedDB，不会上传到第三方。
-- 岗位条件筛选：薪资（月薪/日薪下限）、学历（不超过我的学历）、工作经验、公司规模，以及岗位名/技能标签/JD 关键词（逗号分隔、不区分大小写、支持任一/全部命中）。
-- 公司筛选/黑名单、Boss 活跃度筛选、已沟通记录与导出。
-- 运行节奏支持小数随机间隔，并可设置概率触发的长休息；同一岗位的招呼语和简历图片都有跨页面防重复机制。
+3. 或者：Tampermonkey 管理面板 → 新建脚本 → 全选删除 → 粘贴 `zhipin-auto-greeting.user.js` → 保存。
+4. 打开 BOSS 直聘的岗位列表页（`https://www.zhipin.com/web/geek/jobs`），右侧会出现控制面板，副标题会显示当前版本号。
 
 ## 使用
 
-1. 安装 Tampermonkey / 篡改猴，点上面的安装链接，或新建脚本粘贴 `zhipin-auto-greeting.user.js`。
-2. 在 BOSS 直聘岗位列表页右侧面板里配置常用语，勾选「打招呼后自动发送简历图片」并选择图片。
-3. 进入聊天页时可以先点「试发」验证图片和追加文本能否正常发送，再点「开始」运行。
-4. 开启简历图片补发后，脚本**不再发送任何打招呼文本**：点击沟通时 BOSS 已自动发送招呼语，脚本只发送一张图片和追加语句，避免重复打招呼。弹出「已向BOSS发送消息」时会点「继续沟通」进入聊天页补发，再返回列表。
-5. 若平台提示「对方回复后才能发送图片」，图片会自动跳过并显示原因，不影响已发出的招呼语。
+1. 在岗位列表页右侧面板里配置招呼语（常用语或自定义文本）。
+2. 需要补发简历时勾选「打招呼后自动发送简历图片」，选一张本地图片（PNG/JPG/WEBP/GIF，≤5MB）。
+3. 设置岗位筛选条件、时间间隔、沟通上限。
+4. 先进聊天页点「试发」，确认图片和追加文本能正常发出。
+5. 回到列表页点「开始」。面板会显示当前进度和失败原因。
 
+### 和 BOSS「自动打招呼」开关的关系（重要）
 
+| BOSS 设置里的「自动打招呼」 | 脚本行为 |
+| --- | --- |
+| **关闭**（推荐） | 脚本发你配置的招呼语 → 图片 → 追加文本 |
+| **开启** | 点「沟通」后平台先发一条；脚本检测到「已向BOSS发送消息」弹窗就**跳过招呼语**，只补图片 + 追加文本 |
+
+也就是说：**同一岗位永远只有一条招呼语**。判断依据是那个弹窗，如果 BOSS 改了弹窗文案，脚本可能判断失误——发现两条招呼语时，先把 BOSS 的自动打招呼关掉，脚本这边是稳的。
+
+## 注意事项 / 已知限制
+
+1. **有账号风险**：这是自动化操作，可能违反平台规则，存在被限流或封号的可能。请自担风险、低频使用、小批量试跑。
+2. **强依赖页面结构**：脚本靠 BOSS 的 DOM 和接口特征工作，平台改版就会失效。失效的表现通常是「卡住 / 报错 / 不点沟通」，不会做任何危险操作。
+3. **图片发送依赖 BOSS 的行为**：脚本只把文件塞进聊天页的上传框，不点发送按钮（点了会发两张）。如果你的 BOSS 版本选完图还需要手动点发送，脚本会提示「简历图片发送结果未确认」。
+4. **只保证桌面 Chrome / Edge + Tampermonkey**。手机端、其他浏览器、其他脚本管理器未验证。
+5. **平台限制**：提示「对方回复后才能发送图片」时，图片会被跳过并在面板显示原因，不影响已发出的招呼语。
+6. **建议先用「试发」**：在聊天页单独验证图片链路，再开自动化。
+7. **出现异常时**：面板打开「调试日志」→ 跑一个岗位 → 导出 JSON，日志里保留了每一步的关键事件和当时的页面状态。
+
+## 数据与隐私
+
+**所有数据都只存在你自己的浏览器里，脚本没有任何服务端。**
+
+| 数据 | 存储位置 |
+| --- | --- |
+| 配置（招呼语、筛选条件、时间间隔等） | `localStorage` + Tampermonkey 的 `GM_setValue`（双写，互为备份） |
+| 简历图片、岗位记录、已沟通索引 | IndexedDB `ZhipinAutoGreetingDB` |
+| 调试日志（默认关闭） | `localStorage`，最多 300 条 |
+
+**会联网的地方，全部可控：**
+
+- **脚本自身更新**：Tampermonkey 按脚本头的 `@updateURL` 访问 jsDelivr 检查新版本（可在 Tampermonkey 里关掉）。
+- **导出 Excel**：需要时从 `cdn.sheetjs.com` 懒加载 SheetJS，不导出就不请求。
+- **自定义文本接口**（默认关闭）：只有你把文本来源切成「接口」，脚本才会把**岗位信息**（岗位名、公司、薪资、JD 等）按你填的 URL / 请求头发出去。这是你自己配置的地址，请自行确认可信。
+- **常用语列表**：读取 BOSS 自己的常用语接口，同源请求。
+
+**怎么彻底清空**：浏览器 DevTools → Application → Storage，清掉 `www.zhipin.com` 的 Local Storage 和 IndexedDB；或直接在 Tampermonkey 里删除脚本（GM 存储随之删除）。
+
+## 权限说明
+
+脚本头声明的权限，都是上面功能必需的：
+
+| 声明 | 用途 |
+| --- | --- |
+| `@run-at document-start` | 提前注入，拦截岗位列表/详情接口，否则拿不到岗位数据 |
+| `@grant unsafeWindow` | 访问页面真实的 `window`，才能拦截页面自己的 `fetch` / `history` |
+| `@grant GM_xmlhttpRequest` | 跨域请求兜底：加载 SheetJS、请求你配置的自定义文本接口 |
+| `@grant GM_getValue` / `GM_setValue` | 把配置存进 Tampermonkey 存储，用于跨版本记忆 |
+| `@connect *` | 允许 `GM_xmlhttpRequest` 访问你自定义接口的域名（脚本不知道你会填哪个域名） |
+| `@match /web/geek/jobs*`、`/web/geek/chat*` | 只在岗位列表页和聊天页运行 |
+
+## 常见问题
+
+**Q：更新脚本后配置会不会丢？**
+不会。配置同时写在 `localStorage` 和 Tampermonkey 存储里，读取时合并：小版本更新会带回全部设置；只有大幅改动字段时，被删掉的字段才会回落默认值。
+
+**Q：怎么确认脚本更新成功了？**
+看面板副标题的版本号，例如 `岗位问候自动化 · v0.3.7`。
+
+**Q：同一张简历图片发了两张？**
+先开调试日志跑一个岗位，看 `resume_image_uploaded`（上传完成时的增量）和 `resume_image_duplicate`（发完追加文本后的总数）：
+`added=1` 且 `imageCount=2` 说明是追加文本的发送动作把输入框里残留的附件又发了一次；`added=2` 说明上传本身执行了两次。
+
+**Q：为什么跳到了新标签页？**
+历史版本会出现这个问题（BOSS 的沟通链接是 `target="_blank"`，在新标签页打开后原页面和新页面会各跑一份流程）。v0.3.6 起脚本点击期间会强制同标签页跳转。
+
+## 目录结构
+
+```
+zhipin-auto-greeting.user.js      主脚本（单文件，无构建）
+zhipin-devtools-unlock.user.js    可选：本地调试辅助，降低 BOSS 反调试对 DevTools 的干扰
+tests/dialog-tests.js             浏览器侧回归用例
+tests/run-dialog-tests.mjs        测试入口（无依赖，使用本机 Chrome/Edge）
+AGENTS.md                         面向 AI 维护者的项目约定
+CHANGELOG.md                      版本记录
+```
+
+## 开发与测试
+
+```bash
+# 语法检查
+node --check zhipin-auto-greeting.user.js
+
+# 回归测试（需要本机 Chrome 或 Edge，可用 CHROME_PATH 指定路径）
+node tests/run-dialog-tests.mjs
+```
+
+当前 36 个用例全部通过，覆盖：平台弹窗识别、图片上传框定位、图片消息统计、薪资解析、学历排序、经验标签、公司规模归一、关键词匹配、面板「继续沟通」按钮定位。
+
+约定：单文件、原生 JS、不引入框架和构建工具、中文注释。详见 [AGENTS.md](./AGENTS.md)。
+
+## 更新日志
+
+见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 免责声明 / Disclaimer
 

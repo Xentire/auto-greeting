@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         BOSS直聘控制台解锁
-// @namespace    local.codex.zhipin
+// @name         BOSS直聘控制台解锁（调试辅助）
+// @namespace    https://github.com/Xentire/auto-greeting
 // @version      0.1.0
-// @description  Keep DevTools usable on zhipin.com pages for local JavaScript debugging.
+// @description  本地调试辅助：降低 BOSS 直聘页面反调试逻辑对 DevTools 的干扰。日常使用不需要安装。
 // @match        https://www.zhipin.com/*
 // @match        https://m.zhipin.com/*
 // @match        https://*.zhipin.com/*

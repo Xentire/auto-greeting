@@ -10,3 +10,9 @@ desktop.ini
 *.local
 .env
 .env.*
+
+# 本地导出的投递记录与调试日志（可能包含个人投递数据，不要提交）
+*.xlsx
+*.csv
+zhipin-export-*
+*debug-events*.json
