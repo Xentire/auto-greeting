@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.3.6
+// @version      0.3.7
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -10,6 +10,8 @@
 // @run-at       document-start
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      127.0.0.1
 // @connect      localhost
 // @connect      *
@@ -44,10 +46,12 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.3.6',
+    version: '0.3.7',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
+    // Tampermonkey 的 GM 存储 key：和 configKey 存同一份配置，用于跨版本记忆。
+    gmConfigKey: 'zhipin_config_v1',
     runKey: '__zhipin_auto_greeting_run_state__',
     debugEnabledKey: '__zhipin_auto_greeting_debug_enabled__',
     debugEventsKey: '__zhipin_auto_greeting_debug_events__',
@@ -261,18 +265,58 @@
 
   // 从 localStorage 恢复侧栏配置；解析失败时回退默认值，避免坏配置阻断脚本启动。
   function loadConfig() {
+    const storedConfig = readStoredConfig();
+    // GM 存储按脚本保存，更新脚本、清理站点数据后仍然在；作为 localStorage 的兜底记忆。
+    const backupConfig = readGmConfig();
+
+    // localStorage 优先，GM 备份补齐缺失字段，这样老版本配置不会因为升级丢字段。
+    const merged = Object.assign({}, backupConfig || {}, storedConfig || {});
+    const normalized = repairLoadedConfig(normalizeConfig(merged));
+
+    // 任一侧缺失时把合并结果写回，完成一次性迁移，之后直接命中。
+    if (!storedConfig || !backupConfig) persistConfig(normalized);
+    return normalized;
+  }
+
+  // 读取 localStorage 里的配置；损坏的 JSON 视为没有配置，交给 GM 备份兜底。
+  function readStoredConfig() {
     try {
-      const stored = JSON.parse(localStorage.getItem(APP.configKey) || '{}');
-      return repairLoadedConfig(normalizeConfig(stored));
+      const raw = localStorage.getItem(APP.configKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
     } catch (_) {
-      return normalizeConfig(DEFAULT_CONFIG);
+      return null;
     }
+  }
+
+  // 读取 Tampermonkey 的 GM 存储；没授权或读取失败时静默跳过。
+  function readGmConfig() {
+    try {
+      if (typeof GM_getValue !== 'function') return null;
+      const value = GM_getValue(APP.gmConfigKey, null);
+      if (!value) return null;
+      const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // 同时写入 localStorage 和 GM 存储；任一失败都不影响另一侧。
+  function persistConfig(nextConfig) {
+    try {
+      localStorage.setItem(APP.configKey, JSON.stringify(nextConfig));
+    } catch (_) {}
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(APP.gmConfigKey, nextConfig);
+    } catch (_) {}
   }
 
   // 保存表单配置。这里会和当前配置合并，因此新增字段不需要迁移旧配置。
   function saveConfig(nextConfig) {
     config = normalizeConfig(Object.assign({}, config, nextConfig || {}));
-    localStorage.setItem(APP.configKey, JSON.stringify(config));
+    persistConfig(config);
   }
 
   // 归一化新增数组配置，兼容旧版本 localStorage 和手动编辑过的异常值。
@@ -2760,7 +2804,7 @@
               <div class="za-hint za-image-result" data-role="resumeImageResult" hidden></div>
               <label class="za-label">图片后追加一句话（留空则只发图片）</label>
               <textarea data-field="resumeImageFollowUpText" rows="2" placeholder="支持 {jobName}、{company} 等占位符，例如：简历已附上，期待您的回复～"></textarea>
-              <p class="za-hint">开启后脚本不再发送打招呼文本（点击沟通时 BOSS 已自动发送招呼语），只发送一张图片和下方追加语句；图片只保存在本机浏览器 IndexedDB。若平台限制发图，会在面板显示原因，不影响已发出的招呼语。</p>
+              <p class="za-hint">开启后固定发送三步：招呼语文本 → 一张简历图片 → 下方追加语句。只有检测到平台已自动发过招呼语（“已向BOSS发送消息”弹窗）时才跳过文本，避免两条招呼。图片只保存在本机浏览器 IndexedDB；若平台限制发图，会在面板显示原因，不影响已发出的招呼语。</p>
             </div>
           </section>
 
@@ -4448,25 +4492,48 @@
   // 再统一注入聊天输入框并触发发送，发送后会校验聊天记录中是否出现新消息。
   const GreetingService = {
     // 根据当前配置解析最终问候语，并走统一发送流程。
+    // 开启简历图片后固定三步：招呼语文本 -> 简历图片 -> 追加文本。
+    // 唯一例外是平台已经自动发过招呼语（检测到“已向BOSS发送消息”弹窗），此时跳过文本避免两条招呼。
     async sendCurrent(job) {
-      // 开启简历图片时不再解析/发送问候语：BOSS 点击沟通会自动发招呼语，重复发送会造成两条招呼。
       if (config.resumeImageEnabled) {
         await waitForChatReady(job);
+
+        const runState = RunState.load() || {};
+        // 平台已经自动发过招呼语时不能再补文本，否则同一岗位会出现两条招呼。
+        const platformAlreadyGreeted = Boolean(runState.platformGreetingSent);
+        const resolved = platformAlreadyGreeted
+          ? { messageType: 'platformGreeting', text: '' }
+          : await this.resolveGreetingText(job);
+
+        if (resolved.text) {
+          const beforeSend = await sendChatTextByEnter(resolved.text);
+          await waitForMessageSent(resolved.text, beforeSend);
+        }
+
         await ResumeImageService.sendAfterGreeting(job);
         return {
-          messageType: 'platformGreeting',
-          messagePreview: 'BOSS 已自动发送招呼语，脚本仅补发简历图片',
+          messageType: resolved.messageType,
+          messagePreview: resolved.text
+            ? resolved.text.slice(0, 120)
+            : platformAlreadyGreeted
+              ? 'BOSS 已自动发送招呼语，脚本仅补发简历图片'
+              : '未配置招呼语，仅补发简历图片',
         };
       }
 
-      const resolved = config.greetingMode === 'fastReply'
-        ? await this.resolveFastReplyText(job)
-        : {
-            messageType: 'customText',
-            text: await this.resolveCustomText(job),
-          };
-
+      const resolved = await this.resolveGreetingText(job);
       return this.sendText(resolved.text, job, resolved.messageType);
+    },
+
+    // 解析本轮要发的招呼语：常用语模式走常用语，其它模式走自定义文本/外部接口。
+    async resolveGreetingText(job) {
+      if (config.greetingMode === 'fastReply') {
+        return this.resolveFastReplyText(job);
+      }
+      return {
+        messageType: 'customText',
+        text: await this.resolveCustomText(job),
+      };
     },
 
     // 常用语模式：优先使用已缓存常用语，缺失时刷新接口，最后退回默认问候语。
@@ -4516,7 +4583,7 @@
     },
 
     // 等待聊天页可用、写入消息、触发发送，并确认聊天记录中出现新消息。
-    // 唯一调用方是 sendCurrent；图片模式在这里之前已经被拦截，所以这里只处理文本招呼语。
+    // 唯一调用方是 sendCurrent 的“未开启简历图片”分支；图片模式在 sendCurrent 里自己走三步流程。
     async sendText(text, job, messageType) {
       const finalText = normalizeMessageText(text);
       if (!finalText) throw new Error('问候语文本为空');
@@ -4525,9 +4592,6 @@
 
       const beforeSend = await sendChatTextByEnter(finalText);
       await waitForMessageSent(finalText, beforeSend);
-
-      // 关闭图片时不会走到这里；开启图片时 sendCurrent 已提前返回，不会再补发。
-      await ResumeImageService.sendAfterGreeting(job);
 
       return {
         messageType: messageType || 'customText',
