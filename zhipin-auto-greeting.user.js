@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.3.5
+// @version      0.3.6
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -44,7 +44,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.3.5',
+    version: '0.3.6',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -213,7 +213,16 @@
     db: null,
     // 简历图片资产缓存，避免每次打招呼都读 IndexedDB。
     resumeImageAsset: null,
+    // 当前页面正在发送简历图片的岗位 key，用作进程内单飞锁。
+    resumeImageSendingKey: '',
+    // 脚本最近一次主动点击的时间戳，用于判断新标签页是不是脚本点击引起的。
+    scriptClickAt: 0,
   };
+
+  // 脚本点击的“防新标签页”窗口：BOSS 的「沟通/继续沟通」可能是 target="_blank" 链接，
+  // 一旦聊天页在新标签页打开，原标签页和聊天标签页会各自跑一份补图流程，同一个岗位就会发两张图片。
+  const SCRIPT_CLICK_GUARD_MS = 4000;
+  const nativeWindowOpen = typeof pageWindow.open === 'function' ? pageWindow.open : null;
 
   let config = loadConfig();
 
@@ -223,6 +232,8 @@
   rememberRouteUrl(location.href);
   // document-start 先拦截岗位相关接口，避免页面很早请求岗位列表时脚本拿不到接口数据。
   installNetworkInterceptors();
+  // 同一时间点装好新标签页守卫，保证后面所有脚本点击都在守卫窗口内。
+  installNewTabGuard();
 
   // 在允许的页面挂载面板，并在刷新/跳转后尝试恢复未完成的自动化流程。
   function bootWhenReady() {
@@ -4317,41 +4328,56 @@
     async sendAfterGreeting(job) {
       if (!config.resumeImageEnabled) return null;
 
-      // 同一岗位的图片发送做跨页面去重：列表页和聊天页恢复流程可能同时补发。
+      // 同一岗位只允许发一次图片：进程内单飞锁 + 存储锁双保险。
+      // 列表页跳转、聊天页恢复、另一个标签页都可能调用到这里，任一处命中就跳过。
       const jobKey = getResumeImageJobKey(job);
-      const runState = RunState.load() || {};
-      if (runState.resumeImageSendingKey && runState.resumeImageSendingKey === jobKey) {
-        return { skipped: 'sending' };
-      }
-      const sentKeys = Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [];
-      if (sentKeys.includes(jobKey)) {
-        UI.renderResumeImageResult(true, '本岗位已发过，跳过重复发送');
-        return { skipped: 'duplicate' };
+      if (runtime.resumeImageSendingKey === jobKey) return { skipped: 'sending' };
+
+      // 先确认有图再抢锁：没有图片属于配置问题，不该占用该岗位的发送额度。
+      const asset = await this.loadAsset();
+      if (!asset || !asset.dataUrl) {
+        logDebugEvent('resume_image_missing', { job: summarizeJobForDebug(job) }, 'warn');
+        UI.renderResumeImageResult(false, '还没有选择简历图片');
+        return { skipped: 'missing' };
       }
 
-      // 先占锁再异步发送，避免两个流程同时给同一岗位发两次图片。
-      RunState.patch({ resumeImageSendingKey: jobKey });
+      const claim = claimResumeImageJob(jobKey);
+      if (!claim.ok) {
+        UI.renderResumeImageResult(true, '本岗位已发过简历图片，跳过重复发送');
+        logDebugEvent('resume_image_skip', {
+          jobKey,
+          reason: claim.reason,
+          job: summarizeJobForDebug(job),
+        });
+        return { skipped: claim.reason };
+      }
+
+      runtime.resumeImageSendingKey = jobKey;
       try {
-        const asset = await this.loadAsset();
-        if (!asset || !asset.dataUrl) {
-          logDebugEvent('resume_image_missing', { job: summarizeJobForDebug(job) }, 'warn');
-          UI.renderResumeImageResult(false, '还没有选择简历图片');
-          return { skipped: 'missing' };
+        const beforeImages = await this.sendImageMessage(asset);
+        const followUpSent = await this.sendFollowUpText(job);
+
+        // 图片确认后再对比一次总数：>1 说明这张图被发了两次，写进调试日志便于定位。
+        const imageCount = countNewConversationImages(beforeImages);
+        if (imageCount > 1) {
+          logDebugEvent('resume_image_duplicate', {
+            job: summarizeJobForDebug(job),
+            imageCount,
+          }, 'warn');
         }
 
-        await this.sendImageMessage(asset);
-        const followUpSent = await this.sendFollowUpText(job);
-        RunState.patch({
-          resumeImageSentKeys: sentKeys.concat(jobKey).slice(-50),
-        });
         logDebugEvent('resume_image_sent', {
           job: summarizeJobForDebug(job),
           fileName: asset.name,
           fileSize: asset.size,
           followUpSent,
+          imageCount,
         });
-        UI.renderResumeImageResult(true, followUpSent ? '图片和追加文本已发送' : '图片已发送');
-        return { sent: true, followUpSent };
+        UI.renderResumeImageResult(
+          imageCount <= 1,
+          imageCount <= 1 ? (followUpSent ? '图片和追加文本已发送' : '图片已发送') : '图片发送了多次，请查看调试日志',
+        );
+        return { sent: true, followUpSent, imageCount };
       } catch (error) {
         // 平台硬限制需要暂停脚本，其余失败（例如对方未回复不可发图）交给外层继续跑。
         if (error && error.zhipinAutoPause) throw error;
@@ -4364,11 +4390,13 @@
         UI.renderResumeImageResult(false, message);
         return { error: message };
       } finally {
-        RunState.patch({ resumeImageSendingKey: '' });
+        runtime.resumeImageSendingKey = '';
+        RunState.patch({ resumeImageSendingKey: '', resumeImageSendingAt: 0 });
       }
     },
 
     // 把 dataURL 还原成 File，写入聊天页隐藏的 file input，并等待聊天记录出现新图片。
+    // 返回发送前的图片快照，供调用方事后核对本次到底新增了几张图。
     async sendImageMessage(asset) {
       await waitForChatReady();
       const fileInput = await waitForChatImageFileInput();
@@ -4381,9 +4409,17 @@
 
       const sent = await waitForConversationImageSent(beforeImages);
       if (!sent) throw new Error('简历图片发送结果未确认');
+      // 确认发出后清空 file input：页面后续重渲染时不会拿着同一个 File 再触发一次上传。
+      try {
+        fileInput.value = '';
+      } catch (_) {}
+      // 记录上传刚完成时的图片增量，和发完追加文本后的增量对比就能区分“上传两次”还是“发送两次”。
+      logDebugEvent('resume_image_uploaded', {
+        added: countNewConversationImages(beforeImages),
+      });
       // 留一点时间给图片上传和页面状态刷新，再发送追加文本。
       await sleep(800);
-      return true;
+      return beforeImages;
     },
 
     // 图片之后追加一句话；文本为空或插值后为空时直接跳过。
@@ -4480,27 +4516,17 @@
     },
 
     // 等待聊天页可用、写入消息、触发发送，并确认聊天记录中出现新消息。
+    // 唯一调用方是 sendCurrent；图片模式在这里之前已经被拦截，所以这里只处理文本招呼语。
     async sendText(text, job, messageType) {
       const finalText = normalizeMessageText(text);
       if (!finalText) throw new Error('问候语文本为空');
-
-      // 开启简历图片后，脚本不再注入问候语：点击沟通时 BOSS 已经自动发过招呼语，
-      // 这里只补一张图片和追加文本，行为固定、不依赖弹窗或 DOM 识别。
-      if (config.resumeImageEnabled) {
-        await waitForChatReady(job);
-        await ResumeImageService.sendAfterGreeting(job);
-        return {
-          messageType: 'platformGreeting',
-          messagePreview: 'BOSS 已自动发送招呼语，脚本仅补发简历图片',
-        };
-      }
 
       await waitForChatReady(job);
 
       const beforeSend = await sendChatTextByEnter(finalText);
       await waitForMessageSent(finalText, beforeSend);
 
-      // 招呼语确认发送后再补发简历图片和追加文本；图片失败不会影响打招呼结果。
+      // 关闭图片时不会走到这里；开启图片时 sendCurrent 已提前返回，不会再补发。
       await ResumeImageService.sendAfterGreeting(job);
 
       return {
@@ -4589,6 +4615,7 @@
         imageOnly: false,
         resumeImageSentKeys: [],
         resumeImageSendingKey: '',
+        resumeImageSendingAt: 0,
         startedAt: nowIso(),
       });
 
@@ -5391,9 +5418,17 @@
           }
 
           if (transition !== 'chat') {
+            // 点了“继续沟通”却停在列表页：此时聊天页可能已在别的标签页打开，
+            // 继续跑下一个岗位会造成同一岗位两份流程各发一张图，直接暂停等人工确认更安全。
             RunState.patch({ imageOnly: false });
+            logDebugEvent('resume_image_enter_chat_timeout', {
+              reason,
+              href: location.href,
+              job: summarizeJobForDebug(pendingJob),
+            }, 'warn');
             UI.renderResumeImageResult(false, '点击继续沟通后未进入聊天页');
-            await this.finishPlatformGreeting(RunState.load() || state, pendingJob, reason + '-no-chat', 'BOSS 已自动发送招呼语（未能进入聊天页补发图片）');
+            runtime.automationLoopActive = false;
+            this.pause('点击“继续沟通”后没有进入聊天页，已暂停；请确认浏览器是否打开了其它标签页，然后重新启动');
             return;
           }
         }
@@ -7393,66 +7428,43 @@
     return `${(size / 1024 / 1024).toFixed(1)}MB`;
   }
 
-  // 简历图片去重键：优先使用稳定岗位 ID，缺失时退回岗位名+公司。
+  // 简历图片去重键：优先用稳定岗位标识；只有完全拿不到 ID 时才退回“岗位名+公司”。
+  // 列表页流程和聊天页恢复流程拿到的岗位对象字段不完全一致，必须保证同一个岗位算出同一个 key。
   function getResumeImageJobKey(job) {
-    return normalizeText([
-      job && job.jobKey,
-      job && job.id,
-      job && job.jobName,
-      job && job.company,
-    ].filter(Boolean).join('|')) || 'unknown';
+    const stableKey = [job && job.jobKey, job && job.id]
+      .map((value) => normalizeText(value))
+      .find(Boolean);
+    if (stableKey) return stableKey;
+
+    return normalizeText([job && job.jobName, job && job.company].filter(Boolean).join('|')) || 'unknown';
   }
 
-  // 判断聊天页左侧会话列表是否渲染完成。
-  function hasConversationList() {
-    return Array.from(document.querySelectorAll('.user-list-content li, .user-list li, .chat-user li'))
-      .some((element) => isVisible(element) && normalizeText(element.innerText || element.textContent || '').length > 4);
+  // 该岗位是否已经发过简历图片（跨标签页共享：不同文档读写同一份 localStorage 状态）。
+  function isResumeImageJobSent(runState, jobKey) {
+    const sentKeys = runState && Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [];
+    return sentKeys.includes(jobKey);
   }
 
-  // 在聊天页左侧会话列表中确认当前会话是否对应 pendingJob。
-  function findSelectedConversationForJob(job) {
-    if (!job) return null;
+  // 抢占某个岗位的图片发送权：抢到才允许上传，抢不到说明别处已经发过或在发。
+  // 先把“已发送”写进存储再上传——图片是一次性动作，页面中途跳转/刷新也不能再发第二遍。
+  function claimResumeImageJob(jobKey) {
+    const runState = RunState.load() || {};
+    if (isResumeImageJobSent(runState, jobKey)) return { ok: false, reason: 'duplicate' };
 
-    const bossName = normalizeText(job.bossName);
-    const company = normalizeText(job.company);
-    const jobName = normalizeText(job.jobName);
-    const selectors = [
-      '.user-list-content li.selected',
-      '.user-list-content li.active',
-      '.user-list-content li.cur',
-      '.user-list li.selected',
-      '.user-list li.active',
-      '.user-list li.cur',
-      '.chat-user li.selected',
-      '.chat-user li.active',
-      '.chat-user li.cur',
-      '.friend-content.selected',
-      '.friend-content.active',
-      '.friend-content.cur',
-      '.friend-content-warp.selected',
-      '.friend-content-warp.active',
-      '.friend-content-warp.cur',
-    ];
-    const candidates = Array.from(document.querySelectorAll(selectors.join(','))).filter(isVisible);
-    let best = null;
+    const sendingAt = Number(runState.resumeImageSendingAt || 0);
+    const sameJobSending = runState.resumeImageSendingKey === jobKey;
+    // 锁超过 2 分钟视为上次页面异常退出留下的残留，允许重新抢占。
+    if (sameJobSending && Date.now() - sendingAt < 120000) return { ok: false, reason: 'sending' };
 
-    for (const element of candidates) {
-      const text = normalizeText(element.innerText || element.textContent || '');
-      if (!text || text.length < 2) continue;
-
-      let score = 0;
-      if (bossName && text.includes(bossName)) score += 4;
-      if (company && text.includes(company)) score += 4;
-      if (jobName && text.includes(jobName)) score += 2;
-      if (/正在与Boss|沟通/.test(text)) score += 1;
-
-      if (!best || score > best.score) {
-        best = { element, score, text };
-      }
-    }
-
-    if (!best || best.score < 4) return null;
-    return best;
+    const sentKeys = (Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [])
+      .concat(jobKey)
+      .slice(-50);
+    RunState.patch({
+      resumeImageSendingKey: jobKey,
+      resumeImageSendingAt: Date.now(),
+      resumeImageSentKeys: sentKeys,
+    });
+    return { ok: true };
   }
 
   // 构造“需要人工处理”的暂停错误，区别于真正脚本异常。
@@ -8819,6 +8831,57 @@
     });
   }
 
+  // 记录“脚本正在点击”，window.open 守卫按这个时间窗口生效。
+  function markScriptClickWindow() {
+    runtime.scriptClickAt = Date.now();
+  }
+
+  // 脚本点击前把“聊天页链接”的 target 临时改成当前标签页，点击结束后恢复。
+  // 只处理 /web/geek/chat 链接：岗位详情等其它链接保持原行为，避免误改页面自身的跳转逻辑。
+  function neutralizeChatLinkTargets() {
+    const links = Array.from(document.querySelectorAll('a[target]:not([target="_self"])'))
+      .filter((link) => {
+        const href = String(link.getAttribute('href') || '');
+        return /\/web\/geek\/chat\b/.test(href);
+      });
+    const snapshots = links.map((link) => ({ link, target: link.getAttribute('target') }));
+    snapshots.forEach((item) => {
+      try {
+        item.link.setAttribute('target', '_self');
+      } catch (_) {}
+    });
+    return () => snapshots.forEach((item) => {
+      try {
+        if (item.link.getAttribute('target') === '_self') item.link.setAttribute('target', item.target);
+      } catch (_) {}
+    });
+  }
+
+  // 拦截页面在脚本点击期间调用的 window.open：同源地址改为当前标签页跳转，外链照旧开新窗口。
+  function installNewTabGuard() {
+    if (!nativeWindowOpen) return;
+
+    try {
+      Object.defineProperty(pageWindow, 'open', {
+        configurable: true,
+        writable: true,
+        value: function guardedWindowOpen(url) {
+          const withinScriptClick = url && Date.now() - Number(runtime.scriptClickAt || 0) < SCRIPT_CLICK_GUARD_MS;
+          if (withinScriptClick) {
+            try {
+              const target = new URL(String(url), location.href);
+              if (target.origin === location.origin) {
+                pageWindow.location.assign(target.href);
+                return pageWindow;
+              }
+            } catch (_) {}
+          }
+          return nativeWindowOpen.apply(pageWindow, arguments);
+        },
+      });
+    } catch (_) {}
+  }
+
   // 模拟用户点击，按真实坐标派发 pointer/mouse/click 事件。
   function clickElement(element) {
     if (!element) return;
@@ -8841,18 +8904,26 @@
     };
 
     // BOSS 的部分列表项依赖真实坐标下的 pointer/mouse 事件，单纯 element.click() 不会触发。
-    dispatchPointer(target, 'pointerover', mouseInit);
-    target.dispatchEvent(new MouseEvent('mouseover', mouseInit));
-    dispatchPointer(target, 'pointerdown', mouseInit);
-    target.dispatchEvent(new MouseEvent('mousedown', mouseInit));
-    dispatchPointer(target, 'pointerup', Object.assign({}, mouseInit, { buttons: 0 }));
-    target.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, mouseInit, { buttons: 0 })));
-    target.dispatchEvent(new MouseEvent('click', Object.assign({}, mouseInit, { buttons: 0 })));
+    // 整段点击都处在“防新标签页”窗口内：聊天页链接会被临时改成当前页。
+    markScriptClickWindow();
+    const restoreLinkTargets = neutralizeChatLinkTargets();
+    try {
+      dispatchPointer(target, 'pointerover', mouseInit);
+      target.dispatchEvent(new MouseEvent('mouseover', mouseInit));
+      dispatchPointer(target, 'pointerdown', mouseInit);
+      target.dispatchEvent(new MouseEvent('mousedown', mouseInit));
+      dispatchPointer(target, 'pointerup', Object.assign({}, mouseInit, { buttons: 0 }));
+      target.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, mouseInit, { buttons: 0 })));
+      target.dispatchEvent(new MouseEvent('click', Object.assign({}, mouseInit, { buttons: 0 })));
 
-    if (target !== element) {
-      try {
-        element.click();
-      } catch (_) {}
+      if (target !== element) {
+        try {
+          element.click();
+        } catch (_) {}
+      }
+    } finally {
+      // 链接默认行为在派发时已经执行完，稍后恢复原始 target 即可。
+      setTimeout(restoreLinkTargets, 300);
     }
   }
 
@@ -8947,6 +9018,8 @@
   // 调用元素原生 click，绕过页面可能包装过的实例方法。
   function clickNative(element) {
     if (!element) return;
+    markScriptClickWindow();
+    const restoreLinkTargets = neutralizeChatLinkTargets();
     try {
       element.focus && element.focus();
       const nativeClick = pageWindow.HTMLElement && pageWindow.HTMLElement.prototype.click;
@@ -8957,6 +9030,8 @@
       }
     } catch (_) {
       clickElement(element);
+    } finally {
+      setTimeout(restoreLinkTargets, 300);
     }
   }
 
@@ -9665,10 +9740,6 @@
   }
 
   // 主动补拉详情后的安全校验：优先要求可靠 ID 命中，必要时才退回文本兼容判断。
-  function isFetchedDetailCompatibleWithJob(job, detail, options) {
-    return getFetchedDetailCompatibilityReport(job, detail, options).compatible;
-  }
-
   function getFetchedDetailCompatibilityReport(job, detail, options) {
     const jobKeys = getReliableJobIdentityKeys(job);
     const detailKeyList = getReliableJobIdentityKeys(detail);
