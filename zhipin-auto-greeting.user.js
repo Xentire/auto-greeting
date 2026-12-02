@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.2.0
-// @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片，记录岗位数据。
+// @version      0.3.1
+// @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @match        https://www.zhipin.com/web/geek/jobs*
@@ -22,6 +22,7 @@
  * - 主流程：岗位列表选择岗位 -> 点击沟通按钮 -> 进入聊天页 -> 发送常用语或自定义文本 -> 返回岗位列表继续。
  * - 支持随机时间间隔、聊天/列表等待上限、已沟通跳过、岗位沟通记录导出与清理。
  * - 可选：招呼语发送成功后补发本地简历图片，并可追加一句自定义文本（图片存 IndexedDB）。
+ * - 岗位条件筛选：薪资（月薪/日薪下限）、学历（不超过我的学历）、经验、公司规模，以及岗位名/技能标签/JD 关键词。
  * - 列表耗尽后可自动刷新页面续跑；沟通次数提醒弹窗会自动点击确定，硬限制则暂停。
  * - 点击沟通后出现“已向BOSS发送消息”弹窗时，会自动点击“留在本页”，避免重复发送并继续下一个岗位。
  * - 岗位记录存储在浏览器 IndexedDB，运行状态存储在 localStorage，用于跨页面跳转后恢复自动化。
@@ -43,7 +44,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.2.0',
+    version: '0.3.1',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -81,6 +82,7 @@
   const FEATURE_BLOCK_DEFINITIONS = [
     { id: 'greeting', title: '打招呼配置', defaultEnabled: true, readonly: true },
     { id: 'strategy', title: '运行策略', defaultEnabled: true, readonly: true },
+    { id: 'jobFilter', title: '岗位条件筛选', defaultEnabled: true },
     { id: 'companyFilter', title: '公司筛选', defaultEnabled: true },
     { id: 'companyBlacklist', title: '公司黑名单', defaultEnabled: true },
     { id: 'bossActive', title: 'Boss活跃度筛选', defaultEnabled: true },
@@ -93,6 +95,20 @@
   // 简历图片资产：保存在 IndexedDB 的 assets store，避免 localStorage 配额不足导致写入失败。
   const RESUME_IMAGE_ASSET_ID = 'resumeImage';
   const RESUME_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+  // 岗位条件筛选的可选值：展示值同时作为持久化值，匹配前统一归一化。
+  const JOB_FILTER_EXPERIENCE_OPTIONS = ['在校生', '应届', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上'];
+  const JOB_FILTER_SCALE_OPTIONS = ['0-20人', '20-99人', '100-499人', '500-999人', '1000-9999人', '10000人以上'];
+  const JOB_FILTER_DEGREE_RANK = {
+    '初中及以下': 1,
+    '初中': 1,
+    '中专': 2,
+    '中技': 2,
+    '高中': 3,
+    '大专': 4,
+    '本科': 5,
+    '硕士': 6,
+    '博士': 7,
+  };
 
   // 用户可在侧栏面板中修改的配置；保存到 localStorage 后会在下次打开页面时恢复。
   const DEFAULT_CONFIG = {
@@ -124,6 +140,14 @@
     waitTimeout: 5,
     chatOpenRetries: 2,
     maxCount: 0,
+    // 岗位条件筛选：0 或空表示不限，关键词留空表示不启用。
+    jobFilterSalaryMinMonthly: 0,
+    jobFilterSalaryMinDaily: 0,
+    jobFilterDegree: '',
+    jobFilterExperienceValues: [],
+    jobFilterScaleValues: [],
+    jobKeywordFilterText: '',
+    jobKeywordMatchMode: 'any',
     // 公司过滤和数据维护选项。
     companyFilterMode: 'partial',
     companyFilterValue: '',
@@ -256,6 +280,13 @@
       .filter((item) => availableKeys.has(normalizeBossActiveText(item)));
     next.featurePanelOpen = Boolean(next.featurePanelOpen);
     next.featureBlocks = normalizeFeatureBlocks(next.featureBlocks);
+    next.jobFilterSalaryMinMonthly = Math.max(0, Number(next.jobFilterSalaryMinMonthly) || 0);
+    next.jobFilterSalaryMinDaily = Math.max(0, Number(next.jobFilterSalaryMinDaily) || 0);
+    next.jobFilterDegree = normalizeJobDegreeValue(next.jobFilterDegree);
+    next.jobFilterExperienceValues = normalizeJobFilterSelection(next.jobFilterExperienceValues, JOB_FILTER_EXPERIENCE_OPTIONS);
+    next.jobFilterScaleValues = normalizeJobFilterSelection(next.jobFilterScaleValues, JOB_FILTER_SCALE_OPTIONS);
+    next.jobKeywordFilterText = normalizeText(next.jobKeywordFilterText);
+    next.jobKeywordMatchMode = next.jobKeywordMatchMode === 'all' ? 'all' : 'any';
     next.resumeImageEnabled = Boolean(next.resumeImageEnabled);
     // 追加文本保留换行，避免和公司名归一化共用会压平换行的 normalizeText。
     next.resumeImageFollowUpText = normalizeMessageText(next.resumeImageFollowUpText);
@@ -2730,6 +2761,41 @@
             </div>
           </section>
 
+          <section class="za-section" data-feature-section="jobFilter">
+            <h3>岗位条件筛选</h3>
+            <div class="za-grid-2">
+              <label>月薪下限(K)<input data-field="jobFilterSalaryMinMonthly" type="number" min="0" step="1" placeholder="0 表示不限"></label>
+              <label>日薪下限(元/天)<input data-field="jobFilterSalaryMinDaily" type="number" min="0" step="1" placeholder="0 表示不限"></label>
+            </div>
+            <p class="za-hint">岗位薪资下限低于该值时跳过；「面议」、时薪和无法识别的薪资默认放行。日薪岗位只和日薪下限比较。</p>
+
+            <label class="za-label">我的学历</label>
+            <select data-field="jobFilterDegree">
+              <option value="">不限（不按学历筛选）</option>
+              <option value="高中">高中</option>
+              <option value="中专">中专</option>
+              <option value="大专">大专</option>
+              <option value="本科">本科</option>
+              <option value="硕士">硕士</option>
+              <option value="博士">博士</option>
+            </select>
+            <p class="za-hint">只排除要求高于你学历的岗位；要求「学历不限」的岗位始终通过。</p>
+
+            <label class="za-label">可接受的工作经验（多选，要求「经验不限」的岗位始终通过）</label>
+            <div class="za-filter-grid" data-role="jobFilterExperience"></div>
+
+            <label class="za-label">可接受的公司规模（多选）</label>
+            <div class="za-filter-grid" data-role="jobFilterScale"></div>
+
+            <label class="za-label">岗位关键词（匹配岗位名、技能标签和 JD，不区分大小写）</label>
+            <input data-field="jobKeywordFilterText" type="text" autocomplete="off" spellcheck="false" placeholder="例如：Java，agent，AI应用">
+            <select data-field="jobKeywordMatchMode" title="关键词匹配方式">
+              <option value="any">命中任一关键词即投</option>
+              <option value="all">必须命中全部关键词</option>
+            </select>
+            <p class="za-hint">多个关键词用中文或英文逗号分隔；留空则不按关键词过滤。</p>
+          </section>
+
           <section class="za-section" data-feature-section="companyFilter">
             <h3>公司筛选</h3>
             <div class="za-inline">
@@ -2863,6 +2929,8 @@
         companyBlacklistRemoveButton: root.querySelector('[data-action="removeCompanyBlacklistRule"]'),
         companyBlacklistClearButton: root.querySelector('[data-action="clearCompanyBlacklistRules"]'),
         companyBlacklistSelectedIds: new Set(),
+        jobFilterExperience: root.querySelector('[data-role="jobFilterExperience"]'),
+        jobFilterScale: root.querySelector('[data-role="jobFilterScale"]'),
         resumeImageInput: root.querySelector('[data-role="resumeImageInput"]'),
         resumeImageStatus: root.querySelector('[data-role="resumeImageStatus"]'),
         resumeImagePreviewWrap: root.querySelector('[data-role="resumeImagePreviewWrap"]'),
@@ -2884,6 +2952,7 @@
       this.renderFastReplyOptions();
       this.renderCompanyBlacklistRules();
       this.renderBossActiveFilterOptions();
+      this.renderJobFilterOptions();
       this.refreshResumeImageStatus();
       this.setFeaturePanelOpen(config.featurePanelOpen);
       this.setPanelOpen(config.panelOpen);
@@ -2909,6 +2978,38 @@
           field.name = `zhipin-auto-${key}`;
         }
       });
+    },
+
+    // 渲染经验/规模多选组；选项值直接复用配置里的持久化值。
+    renderJobFilterOptions() {
+      this.renderJobFilterGroup('jobFilterExperience', JOB_FILTER_EXPERIENCE_OPTIONS, config.jobFilterExperienceValues);
+      this.renderJobFilterGroup('jobFilterScale', JOB_FILTER_SCALE_OPTIONS, config.jobFilterScaleValues);
+    },
+
+    renderJobFilterGroup(role, options, selectedValues) {
+      const container = runtime.ui && runtime.ui[role];
+      if (!container) return;
+
+      const selected = new Set(selectedValues || []);
+      container.innerHTML = options.map((value) => `
+        <label class="za-filter-option">
+          <input type="checkbox" data-role="${role}Input" value="${escapeHtml(value)}"${selected.has(value) ? ' checked' : ''}>
+          <span>${escapeHtml(value)}</span>
+        </label>
+      `).join('');
+    },
+
+    // 多选框变化后收集当前选中值并写入配置，保证刷新后仍保留。
+    updateJobFilterSelection(role) {
+      const containerRole = role === 'jobFilterExperienceInput' ? 'jobFilterExperience' : 'jobFilterScale';
+      const container = runtime.ui && runtime.ui[containerRole];
+      if (!container) return;
+
+      const values = Array.from(container.querySelectorAll('input[type="checkbox"]:checked'))
+        .map((input) => input.value);
+      saveConfig(role === 'jobFilterExperienceInput'
+        ? { jobFilterExperienceValues: values }
+        : { jobFilterScaleValues: values });
     },
 
     // 读取并展示已保存的简历图片；面板挂载和保存图片后都会调用。
@@ -3140,6 +3241,11 @@
       root.addEventListener('change', (event) => {
         if (event.target && event.target.dataset && event.target.dataset.role === 'resumeImageInput') {
           this.handleResumeImageSelection(event);
+          return;
+        }
+        const changeRole = event.target && event.target.dataset && event.target.dataset.role;
+        if (changeRole === 'jobFilterExperienceInput' || changeRole === 'jobFilterScaleInput') {
+          this.updateJobFilterSelection(changeRole);
           return;
         }
         if (event.target && event.target.dataset && event.target.dataset.role === 'debugLogEnabled') {
@@ -3414,6 +3520,7 @@
       this.renderDebugLogControls();
       this.renderCompanyBlacklistRules();
       this.renderBossActiveFilterOptions();
+      this.renderJobFilterOptions();
     },
 
     // 调试日志不属于运行配置，单独同步本地开关和日志条数。
@@ -4593,6 +4700,13 @@
           return 'processed';
         }
 
+        // 列表接口已带薪资/学历/经验/规模，先做一次快速筛选，避免为不匹配岗位点击卡片和抓详情。
+        const preFilterDecision = evaluateJobConditionFilters(job, { includeKeywords: false });
+        if (!preFilterDecision.ok) {
+          await this.skipJobConditionFilter(job, cursorIndex, preFilterDecision, domInfo);
+          return 'processed';
+        }
+
         if (config.skipContacted && ContactedIndex.has(job)) {
           UI.setStatus(`本地记录已沟通，跳过：${job.jobName || ''} / ${job.company || ''}`, 'warn');
           await Database.saveJobRecord(job, {
@@ -4643,6 +4757,38 @@
       const scanKey = getJobScanKey(job, domInfo);
       RunState.patch(buildProcessedJobPatch(
         Object.assign({}, state, { pendingJobKey: scanKey || state.pendingJobKey || '' }),
+        job,
+        domInfo,
+        Object.assign(captureJobListPosition(job), { pendingJobKey: '' }),
+      ));
+      scrollAheadByJobKey(scanKey);
+      return 'processed';
+    },
+
+    // 岗位条件筛选命中时记录跳过原因并推进游标；该岗位不会进入聊天页。
+    async skipJobConditionFilter(job, cursorIndex, decision, domInfo) {
+      const message = decision && decision.message || '岗位条件不匹配';
+      UI.setStatus(`岗位条件不匹配，跳过：${job.jobName || ''}（${message}）`, 'warn');
+      logDebugEvent('skip_job_condition_filter', {
+        cursorIndex,
+        filterType: decision && decision.type,
+        message,
+        job: summarizeJobForDebug(job),
+      }, 'warn');
+      await Database.saveJobRecord(job, {
+        status: 'skipped_job_filter',
+        listIndex: cursorIndex,
+        skippedAt: nowIso(),
+        skipReason: 'job_condition_filter',
+        filterType: decision && decision.type || '',
+        filterMessage: message,
+        pageUrl: location.href,
+      });
+
+      const scanKey = getJobScanKey(job, domInfo);
+      const state = Object.assign({}, RunState.load() || {}, { pendingJobKey: scanKey });
+      RunState.patch(buildProcessedJobPatch(
+        state,
         job,
         domInfo,
         Object.assign(captureJobListPosition(job), { pendingJobKey: '' }),
@@ -4750,6 +4896,12 @@
         job: summarizeJobForDebug(job),
         fullDetail: summarizeJobForDebug(fullDetail),
       });
+
+      // 详情补全后再做一次完整筛选：JD 正文和技能标签此时才可用。
+      const conditionDecision = evaluateJobConditionFilters(job);
+      if (!conditionDecision.ok) {
+        return this.skipJobConditionFilter(job, cursorIndex, conditionDecision, cardDomInfo);
+      }
 
       await Database.saveJobRecord(job, {
         status: 'clicked',
@@ -8614,6 +8766,180 @@
     return companyTextMatches(company, config.companyFilterMode, value);
   }
 
+  // 经验/规模多选值归一：只保留预设选项，兼容手动编辑过的旧配置。
+  function normalizeJobFilterSelection(values, allowedOptions) {
+    const allowed = new Set(allowedOptions);
+    const list = Array.isArray(values) ? values : String(values || '').split(/[,，、\n]+/);
+    return Array.from(new Set(list.map(normalizeText).filter((value) => allowed.has(value))));
+  }
+
+  // 学历值归一：BOSS 会返回“学历不限”“中专/中技”等不同写法。
+  function normalizeJobDegreeValue(value) {
+    const text = normalizeText(value);
+    if (!text || /不限/.test(text)) return '';
+    if (/博士/.test(text)) return '博士';
+    if (/硕士|研究生/.test(text)) return '硕士';
+    if (/本科/.test(text)) return '本科';
+    if (/大专|专科/.test(text)) return '大专';
+    if (/高中/.test(text)) return '高中';
+    if (/中专|中技|中职/.test(text)) return '中专';
+    if (/初中/.test(text)) return '初中';
+    return '';
+  }
+
+  // 学历排序：数值越大要求越高；0 表示不限或无法识别，筛选时放行。
+  function getJobDegreeRank(value) {
+    return JOB_FILTER_DEGREE_RANK[normalizeJobDegreeValue(value)] || 0;
+  }
+
+  // 经验值归一为标签数组：BOSS 会把实习岗标成「在校生」或「在校/应届」，需要同时识别。
+  // 返回空数组表示“经验不限”或无法识别，筛选时放行。
+  function getJobExperienceTags(value) {
+    const text = normalizeText(value).replace(/\s+/g, '').replace(/[—–~～]/g, '-');
+    if (!text || /不限/.test(text)) return [];
+
+    const tags = [];
+    if (/在校/.test(text)) tags.push('在校生');
+    if (/应届/.test(text)) tags.push('应届');
+    if (/1年以内|一年以内/.test(text)) tags.push('1年以内');
+    if (/1-3年/.test(text)) tags.push('1-3年');
+    if (/3-5年/.test(text)) tags.push('3-5年');
+    if (/5-10年/.test(text)) tags.push('5-10年');
+    if (/10年以上/.test(text)) tags.push('10年以上');
+    return tags;
+  }
+
+  // 公司规模值归一；只接受预设档位，无法识别时放行。
+  function normalizeJobScaleValue(value) {
+    const text = normalizeText(value).replace(/\s+/g, '');
+    if (!text || /不限/.test(text)) return '';
+    return JOB_FILTER_SCALE_OPTIONS.find((option) => option === text) || '';
+  }
+
+  // 解析 BOSS 薪资文本：支持 15-25K、15K-25K、200-300元/天、8000-12000元/月、20-40万/年。
+  // 面议、时薪和无法识别的格式返回 unknown，由调用方默认放行。
+  function parseJobSalary(value) {
+    const text = normalizeText(value);
+    if (!text || /面议/.test(text)) return { kind: 'unknown', min: 0, max: 0 };
+
+    const sep = '[-~—–至]';
+    const readRange = (match, scale) => {
+      const first = Number(match[1]);
+      const second = match[2] === undefined ? first : Number(match[2]);
+      const low = Math.min(first, second);
+      const high = Math.max(first, second);
+      return {
+        min: Math.round(low * scale * 100) / 100,
+        max: Math.round(high * scale * 100) / 100,
+      };
+    };
+
+    // 日薪：200-300元/天、200元/天
+    let match = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(?:元\\s*)?${sep}\\s*(\\d+(?:\\.\\d+)?)\\s*(?:元)?\\s*\\/\\s*天`).exec(text);
+    if (!match) match = /(\d+(?:\.\d+)?)\s*(?:元)?\s*\/\s*天/.exec(text);
+    if (match) return Object.assign({ kind: 'daily' }, readRange(match, 1));
+
+    // 时薪暂不参与比较。
+    if (/\/\s*(?:时|小时)/.test(text)) return { kind: 'unknown', min: 0, max: 0 };
+
+    // 年薪折算月薪 K。
+    match = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${sep}\\s*(\\d+(?:\\.\\d+)?)\\s*万\\s*\\/\\s*年`).exec(text);
+    if (!match) match = /(\d+(?:\.\d+)?)\s*万\s*\/\s*年/.exec(text);
+    if (match) return Object.assign({ kind: 'monthly' }, readRange(match, 10000 / 12 / 1000));
+
+    // 元/月折算 K。
+    match = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(?:元\\s*)?${sep}\\s*(\\d+(?:\\.\\d+)?)\\s*元\\s*\\/\\s*月`).exec(text);
+    if (!match) match = /(\d+(?:\.\d+)?)\s*元\s*\/\s*月/.exec(text);
+    if (match) return Object.assign({ kind: 'monthly' }, readRange(match, 1 / 1000));
+
+    // K 月薪：15-25K·13薪、15K-25K、15K
+    match = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*[Kk千]?\\s*${sep}\\s*(\\d+(?:\\.\\d+)?)\\s*[Kk千]`).exec(text)
+      || new RegExp(`(\\d+(?:\\.\\d+)?)\\s*[Kk千]\\s*${sep}\\s*(\\d+(?:\\.\\d+)?)`).exec(text)
+      || /(\d+(?:\.\d+)?)\s*[Kk千]/.exec(text);
+    if (match) return Object.assign({ kind: 'monthly' }, readRange(match, 1));
+
+    // 万/月：1.5-2万 折算成 15-20K。
+    match = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${sep}\\s*(\\d+(?:\\.\\d+)?)\\s*万`).exec(text);
+    if (!match) match = /(\d+(?:\.\d+)?)\s*万/.exec(text);
+    if (match) return Object.assign({ kind: 'monthly' }, readRange(match, 10));
+
+    return { kind: 'unknown', min: 0, max: 0 };
+  }
+
+  // 关键词支持中文逗号、英文逗号、分号和换行分隔。
+  function parseJobKeywordList(value) {
+    return Array.from(new Set(String(value || '')
+      .split(/[,，;；\n]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)));
+  }
+
+  // 关键词匹配范围：岗位名 + 技能标签 + JD 正文，统一转小写实现不区分大小写。
+  function getJobKeywordSearchText(job) {
+    return [
+      job && job.jobName,
+      ...(Array.isArray(job && job.showSkills) ? job.showSkills : []),
+      job && job.postDescription,
+    ].filter(Boolean).join('\n').toLowerCase();
+  }
+
+  // 关键词判定：any 命中任一即可，all 必须全部命中。
+  function jobKeywordMatches(text, keywords, mode) {
+    const source = String(text || '').toLowerCase();
+    const list = (keywords || []).map((keyword) => String(keyword).toLowerCase()).filter(Boolean);
+    if (!list.length) return true;
+    const matched = list.filter((keyword) => source.includes(keyword));
+    return mode === 'all' ? matched.length === list.length : matched.length > 0;
+  }
+
+  // 岗位条件统一判定：includeKeywords=false 时只检查薪资/学历/经验/规模，用于点击卡片前的快速跳过。
+  // 字段无法识别时一律放行，避免数据缺失导致误杀岗位。
+  function evaluateJobConditionFilters(job, options) {
+    const settings = options || {};
+    const monthlyMin = Number(config.jobFilterSalaryMinMonthly || 0);
+    const dailyMin = Number(config.jobFilterSalaryMinDaily || 0);
+
+    if (monthlyMin > 0 || dailyMin > 0) {
+      const salary = parseJobSalary(job && job.salary);
+      if (salary.kind === 'monthly' && monthlyMin > 0 && salary.min < monthlyMin) {
+        return { ok: false, type: 'salary', message: `月薪 ${job.salary} 低于下限 ${monthlyMin}K` };
+      }
+      if (salary.kind === 'daily' && dailyMin > 0 && salary.min < dailyMin) {
+        return { ok: false, type: 'salary', message: `日薪 ${job.salary} 低于下限 ${dailyMin}元/天` };
+      }
+    }
+
+    const userRank = getJobDegreeRank(config.jobFilterDegree);
+    const jobRank = getJobDegreeRank(job && job.degree);
+    if (userRank && jobRank > userRank) {
+      return { ok: false, type: 'degree', message: `要求 ${job.degree}，高于你的学历 ${config.jobFilterDegree}` };
+    }
+
+    const experienceValues = normalizeJobFilterSelection(config.jobFilterExperienceValues, JOB_FILTER_EXPERIENCE_OPTIONS);
+    const experienceTags = getJobExperienceTags(job && job.experience);
+    if (experienceValues.length && experienceTags.length && !experienceTags.some((tag) => experienceValues.includes(tag))) {
+      return { ok: false, type: 'experience', message: `经验 ${job.experience} 不在可接受范围` };
+    }
+
+    const scaleValues = normalizeJobFilterSelection(config.jobFilterScaleValues, JOB_FILTER_SCALE_OPTIONS);
+    const scale = normalizeJobScaleValue(job && job.companyScale);
+    if (scaleValues.length && scale && !scaleValues.includes(scale)) {
+      return { ok: false, type: 'scale', message: `公司规模 ${job.companyScale} 不在可接受范围` };
+    }
+
+    if (settings.includeKeywords !== false) {
+      const keywords = parseJobKeywordList(config.jobKeywordFilterText);
+      if (keywords.length) {
+        const text = getJobKeywordSearchText(job);
+        if (!jobKeywordMatches(text, keywords, config.jobKeywordMatchMode)) {
+          return { ok: false, type: 'keyword', message: `未命中关键词：${keywords.join('，')}` };
+        }
+      }
+    }
+
+    return { ok: true };
+  }
+
   // 收集岗位上可用于黑名单匹配的公司名，详情补全后会包含全称/简称。
   function getCompanyMatchCandidates(job, fallbackCompany) {
     const values = [
@@ -10252,6 +10578,20 @@
         grid-template-columns: 1fr 1fr;
         gap: 8px;
       }
+      #zhipin-auto-greeting-root .za-filter-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px 8px;
+        margin: 4px 0 10px;
+      }
+      #zhipin-auto-greeting-root .za-filter-option {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        margin: 0;
+        font-size: 12px;
+        color: var(--za-text);
+      }
       #zhipin-auto-greeting-root .za-label,
       #zhipin-auto-greeting-root .za-hint {
         color: var(--za-muted);
@@ -10348,6 +10688,13 @@
       dataUrlToFile,
       normalizeImageFileName,
       formatFileSize,
+      // 岗位条件筛选用例：只暴露纯函数，便于验证薪资解析、学历排序和关键词匹配。
+      parseJobSalary,
+      getJobDegreeRank,
+      getJobExperienceTags,
+      normalizeJobScaleValue,
+      parseJobKeywordList,
+      jobKeywordMatches,
       resetDialogThrottle() {
         runtime.lastBossDialogDismissAt = 0;
       },

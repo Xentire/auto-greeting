@@ -229,6 +229,29 @@
       `${resumeFile && resumeFile.name} / ${resumeFile && resumeFile.type} / ${resumeFile && resumeFile.size}`);
     assert('图片文件名补齐扩展名', api.normalizeImageFileName('resume', 'image/jpeg') === 'resume.jpg', api.normalizeImageFileName('resume', 'image/jpeg'));
     assert('图片大小格式化', api.formatFileSize(1536) === '2KB', api.formatFileSize(1536));
+
+    // 13. 岗位条件筛选：薪资解析支持月薪、日薪、年薪和面议。
+    const monthlySalary = api.parseJobSalary('15-25K·13薪');
+    assert('解析月薪区间', monthlySalary.kind === 'monthly' && monthlySalary.min === 15 && monthlySalary.max === 25, JSON.stringify(monthlySalary));
+    const dailySalary = api.parseJobSalary('200-300元/天');
+    assert('解析日薪区间', dailySalary.kind === 'daily' && dailySalary.min === 200 && dailySalary.max === 300, JSON.stringify(dailySalary));
+    const annualSalary = api.parseJobSalary('24-36万/年');
+    assert('年薪折算月K', annualSalary.kind === 'monthly' && Math.round(annualSalary.min) === 20 && Math.round(annualSalary.max) === 30, JSON.stringify(annualSalary));
+    const unknownSalary = api.parseJobSalary('薪资面议');
+    assert('面议薪资不参与筛选', unknownSalary.kind === 'unknown', JSON.stringify(unknownSalary));
+
+    // 14. 学历、经验、规模和关键词归一。
+    assert('硕士要求高于本科学历', api.getJobDegreeRank('本科') < api.getJobDegreeRank('硕士'), `${api.getJobDegreeRank('本科')} < ${api.getJobDegreeRank('硕士')}`);
+    assert('学历不限不参与筛选', api.getJobDegreeRank('学历不限') === 0, api.getJobDegreeRank('学历不限'));
+    const internTags = api.getJobExperienceTags('在校/应届');
+    assert('在校与应届可同时识别', internTags.length === 2 && internTags.includes('在校生') && internTags.includes('应届'), JSON.stringify(internTags));
+    assert('在校生单独识别', api.getJobExperienceTags('在校生').join(',') === '在校生', JSON.stringify(api.getJobExperienceTags('在校生')));
+    assert('经验不限不参与筛选', api.getJobExperienceTags('经验不限').length === 0, JSON.stringify(api.getJobExperienceTags('经验不限')));
+    assert('公司规模归一', api.normalizeJobScaleValue('100-499人') === '100-499人', api.normalizeJobScaleValue('100-499人'));
+    const keywords = api.parseJobKeywordList('Java，agent，AI应用');
+    assert('关键词按中文逗号切分', keywords.length === 3 && keywords[0] === 'Java', JSON.stringify(keywords));
+    assert('关键词不区分大小写', api.jobKeywordMatches('Java Spring AI应用', ['java', 'AI应用'], 'all') === true, 'java/AI应用');
+    assert('关键词任一命中模式', api.jobKeywordMatches('Python 后端', ['java', 'python'], 'any') === true && api.jobKeywordMatches('Go 后端', ['java', 'python'], 'any') === false, 'any');
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }
