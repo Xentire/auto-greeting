@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.4.6
+// @version      0.4.7
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.4.6',
+    version: '0.4.7',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -5987,6 +5987,92 @@
       return { reason: isChatPage() ? 'navigated' : 'no_dialog' };
     },
 
+    // 点开卡片后，右侧详情没有在等待上限内切成目标岗位：先记录现场并重试一次点击，
+    // 还是不行就判定这个岗位打不开，交给调用方跳过。
+    // 以前这里直接抛错 → fatal → 整轮停掉，一个慢详情就能把整个海投打断。
+    async resolveJobDetailForChat(card, job, cursorIndex) {
+      const firstTimeout = Math.max(6000, getWaitTimeout() * 1000);
+      try {
+        return { job, ready: await waitForJobCommunicationDetail(job, firstTimeout) };
+      } catch (error) {
+        logDebugEvent('job_detail_wait_timeout', {
+          cursorIndex,
+          attempt: 1,
+          timeout: firstTimeout,
+          message: error && error.message || String(error),
+          diagnose: collectJobDetailDiagnosis(job),
+          job: summarizeJobForDebug(job),
+        }, 'warn');
+      }
+
+      if (runtime.stopRequested) return { job, ready: null };
+
+      // 列表重渲染经常把第一次点击吃掉：卡片节点已被替换，手里的 card 是旧节点，
+      // 点上去没有反应，右侧还停在上一份详情，标题一直对不上。
+      const scanKey = getJobScanKey(job);
+      const freshEntry = scanKey
+        ? getVisibleJobScanEntries().find((entry) => entry.key === scanKey)
+        : null;
+      const targetCard = freshEntry && freshEntry.card || card;
+      UI.setStatus(`岗位详情未就绪，重试打开：${job.jobName || ''}`, 'warn');
+      targetCard.scrollIntoView({ block: 'center', inline: 'nearest' });
+      await sleep(300);
+      clickElement(targetCard);
+
+      const retryResourceStartedAt = typeof performance !== 'undefined' ? performance.now() : 0;
+      const retryApiDetail = await JobRepository.waitForJobDetail(
+        job,
+        Math.min(3000, Math.max(2000, getWaitTimeout() * 500)),
+        retryResourceStartedAt,
+        { includeHtml: false, forceApiFetch: true },
+      );
+      if (retryApiDetail) job = mergeJobInfo(job, retryApiDetail);
+
+      const retryTimeout = Math.max(4000, getWaitTimeout() * 800);
+      try {
+        return { job, ready: await waitForJobCommunicationDetail(job, retryTimeout) };
+      } catch (retryError) {
+        logDebugEvent('job_detail_wait_timeout', {
+          cursorIndex,
+          attempt: 2,
+          timeout: retryTimeout,
+          message: retryError && retryError.message || String(retryError),
+          diagnose: collectJobDetailDiagnosis(job),
+          job: summarizeJobForDebug(job),
+        }, 'warn');
+        return { job, ready: null };
+      }
+    },
+
+    // 详情始终打不开时只跳过这一个岗位：记一条 skipped_detail_timeout 并推进游标，
+    // 与公司黑名单/条件筛选的跳过路径保持一致，整轮继续跑。
+    async skipJobDetailTimeout(job, cursorIndex, domInfo, scanKey) {
+      UI.setStatus(`岗位详情未就绪，跳过：${job.jobName || '未知岗位'}`, 'warn');
+      logDebugEvent('skip_job_detail_timeout', {
+        cursorIndex,
+        scanKey,
+        job: summarizeJobForDebug(job),
+        diagnose: collectJobDetailDiagnosis(job),
+      }, 'warn');
+      await Database.saveJobRecord(job, {
+        status: 'skipped_detail_timeout',
+        listIndex: cursorIndex,
+        skippedAt: nowIso(),
+        skipReason: 'job_detail_timeout',
+        pageUrl: location.href,
+      });
+      const state = Object.assign({}, RunState.load() || {}, { pendingJobKey: scanKey });
+      RunState.patch(buildProcessedJobPatch(
+        state,
+        job,
+        domInfo,
+        Object.assign(captureJobListPosition(job), { pendingJobKey: '' }),
+      ));
+      scrollAheadByJobKey(scanKey);
+      runtime.pendingJobDelay = false;
+      return 'processed';
+    },
+
     // 单个岗位的沟通流程：选中卡片、补详情、保存 clicked、点击沟通按钮。
     async communicateWithCard(card, job, cursorIndex, initialDomInfo) {
       // 停止是在异步流程中间按下的：这里先拦一道，别让“补详情”结束时又去点沟通。
@@ -6016,7 +6102,13 @@
       );
       if (apiDetail) job = mergeJobInfo(job, apiDetail);
       // 接口详情先补全岗位 ID，再等待右侧标题和对应沟通按钮稳定，防止误点上一张卡片的残留按钮。
-      const detailReady = await waitForJobCommunicationDetail(job, getWaitTimeout() * 1000);
+      // 详情没切成目标岗位时会先重试一次点击；仍然失败就跳过本岗位，不再让整轮 fatal 停摆。
+      const detailOutcome = await this.resolveJobDetailForChat(card, job, cursorIndex);
+      job = detailOutcome.job;
+      if (!detailOutcome.ready) {
+        return this.skipJobDetailTimeout(job, cursorIndex, cardDomInfo, scanKey);
+      }
+      const detailReady = detailOutcome.ready;
       const chatButton = detailReady.chatButton;
       const domDetail = detailReady.detail;
       const buttonText = normalizeText(chatButton.innerText || chatButton.textContent || '');
@@ -8416,14 +8508,28 @@
     );
   }
 
-  // 在岗位详情页查找“立即沟通/继续沟通”按钮，点击它会进入聊天页。
+  // 收集页面上可见的“立即沟通/继续沟通”按钮。
+  // BOSS 不同版本这里可能是 a 也可能是 button，class 有的只有 op-btn-chat、有的同时带 op-btn，
+  // 所以选择器不能写死成 a.op-btn.op-btn-chat，否则某些岗位会一个按钮都找不到。
+  function collectVisibleChatButtons() {
+    const elements = Array.from(document.querySelectorAll('a.op-btn-chat, button.op-btn-chat, a.op-btn.op-btn-chat'));
+    return elements.filter((element) => isVisible(element)
+      && /立即沟通|继续沟通/.test(normalizeText(element.innerText || element.textContent || '')));
+  }
+
+  // 左侧岗位卡片里也有同名按钮，详情区的按钮才是当前详情岗位的沟通入口。
+  function isChatButtonInJobList(element) {
+    return Boolean(element.closest('.job-card-box, .job-list-box, .job-list-container, .job-list-wrapper'));
+  }
+
+  // 在岗位详情页查找“立即沟通/继续沟通”按钮，点击它会进入聊天页或直接发招呼语。
   function findChatButton(job) {
-    const candidates = Array.from(document.querySelectorAll('a.op-btn.op-btn-chat'))
-      .filter((element) => isVisible(element) && /立即沟通|继续沟通/.test(normalizeText(element.innerText || element.textContent || '')));
+    const candidates = collectVisibleChatButtons();
+    if (!candidates.length) return null;
     const encryptJobId = normalizeText(job && job.encryptJobId);
     if (!encryptJobId) return candidates[0] || null;
 
-    return candidates.find((element) => {
+    const matched = candidates.find((element) => {
       const identityText = [
         element.getAttribute('ka'),
         element.getAttribute('href'),
@@ -8431,7 +8537,47 @@
         element.getAttribute('data-job-id'),
       ].filter(Boolean).join('|');
       return identityText.includes(encryptJobId);
-    }) || null;
+    });
+    if (matched) return matched;
+
+    // 按钮可能压根没带 ka/href，也可能换了加密参数名。此时只要详情区只有一个沟通按钮，
+    // 就可以认定它是当前岗位的按钮——调用方已经校验过右侧标题属于目标岗位。
+    const detailCandidates = candidates.filter((element) => !isChatButtonInJobList(element));
+    if (detailCandidates.length === 1) {
+      logDebugEvent('chat_button_identity_fallback', {
+        encryptJobId,
+        buttonText: normalizeText(detailCandidates[0].innerText || detailCandidates[0].textContent || ''),
+        buttonKa: detailCandidates[0].getAttribute('ka') || '',
+        buttonHref: detailCandidates[0].getAttribute('href') || '',
+        candidateCount: candidates.length,
+      }, 'warn');
+      return detailCandidates[0];
+    }
+    return null;
+  }
+
+  // 详情等待失败时把现场信息一次性记进调试日志。
+  // BOSS 禁止开 DevTools，出问题时只能靠这段快照判断是详情没渲染、按钮没了，还是标题没切过去。
+  function collectJobDetailDiagnosis(job) {
+    const detailRoot = Array.from(document.querySelectorAll('.job-detail-box')).find((element) => isVisible(element)) || null;
+    const detail = detailRoot ? extractDetailInfo() : {};
+    const dialog = findBossPlatformDialog();
+    return {
+      href: location.href,
+      hasDetailRoot: Boolean(detailRoot),
+      detailJobName: normalizeText(detail && detail.jobName),
+      detailCompany: normalizeText(detail && detail.company),
+      targetJobName: normalizeText(job && job.jobName),
+      targetCompany: normalizeText(job && job.company),
+      targetEncryptJobId: normalizeText(job && job.encryptJobId),
+      chatButtons: collectVisibleChatButtons().map((element) => ({
+        text: normalizeText(element.innerText || element.textContent || ''),
+        ka: element.getAttribute('ka') || '',
+        href: element.getAttribute('href') || '',
+        inJobList: isChatButtonInJobList(element),
+      })),
+      dialogKind: normalizeText(dialog && dialog.kind),
+    };
   }
 
   // 聊天页常用语按钮定位，当前发送流程主要使用文本注入，这里保留给兼容判断。
@@ -12358,6 +12504,17 @@
       inboxFindConversation(record) {
         const found = InboxService.findConversation(record || {});
         return found ? { name: found.name, company: found.company, jobName: found.jobName } : null;
+      },
+      // 沟通按钮定位用例：只回传可序列化字段，验证选择器兼容性和身份兜底。
+      findChatButton(job) {
+        const found = findChatButton(job || {});
+        if (!found) return null;
+        return {
+          text: normalizeText(found.innerText || found.textContent || ''),
+          ka: found.getAttribute('ka') || '',
+          href: found.getAttribute('href') || '',
+          inJobList: isChatButtonInJobList(found),
+        };
       },
       resetDialogThrottle() {
         runtime.lastBossDialogDismissAt = 0;

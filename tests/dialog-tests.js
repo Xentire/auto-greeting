@@ -397,6 +397,35 @@
       greetedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
     });
     assert('陈旧记录并列时仍拒绝匹配', staleAmbiguous === null, JSON.stringify(staleAmbiguous));
+
+    // 19. 沟通按钮定位：BOSS 有的版本只给 op-btn-chat、且不带 ka/href，
+    // 原来的 a.op-btn.op-btn-chat + 身份字段强匹配会一个都找不到，最终报“详情与沟通按钮等待超时”。
+    clearStage();
+    render(`
+      <div class="job-detail-box">
+        <div class="job-detail-header"><span class="job-name">Java后端开发</span></div>
+        <a class="op-btn-chat" href="javascript:;">立即沟通</a>
+      </div>
+    `);
+    const looseButton = api.findChatButton({ encryptJobId: 'abc123', jobName: 'Java后端开发' });
+    assert('只有 op-btn-chat 类名也能定位按钮', Boolean(looseButton), JSON.stringify(looseButton));
+    assert('按钮缺少身份字段时用详情区唯一按钮兜底', looseButton && looseButton.text === '立即沟通' && looseButton.inJobList === false, JSON.stringify(looseButton));
+
+    // 20. 左侧列表卡片里的“立即沟通”不能抢走详情区的按钮。列表卡片在虚拟滚动里通常先渲染，
+    // 之前按身份匹配失败就会直接返回 null，这里验证优先级仍然是“详情区优先”。
+    clearStage();
+    render(`
+      <div class="job-list-box">
+        <div class="job-card-box"><a class="op-btn-chat" href="javascript:;">立即沟通</a></div>
+        <div class="job-card-box"><a class="op-btn-chat" href="javascript:;">立即沟通</a></div>
+      </div>
+      <div class="job-detail-box">
+        <div class="job-detail-header"><span class="job-name">Java后端开发</span></div>
+        <a class="op-btn-chat" href="javascript:;">继续沟通</a>
+      </div>
+    `);
+    const detailButton = api.findChatButton({ encryptJobId: 'unknown-id', jobName: 'Java后端开发' });
+    assert('列表同名按钮不会抢占详情按钮', detailButton && detailButton.text === '继续沟通' && detailButton.inJobList === false, JSON.stringify(detailButton));
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }

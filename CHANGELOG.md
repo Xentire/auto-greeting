@@ -2,6 +2,19 @@
 
 版本号同时写入脚本头的 `@version` 和代码里的 `APP.version`，面板副标题会显示当前版本。
 
+## v0.4.7（修「当前岗位详情与沟通按钮 等待超时」直接停掉整轮）
+
+- 主因一：沟通按钮选择器写死成 `a.op-btn.op-btn-chat`，要求元素同时带 `op-btn` 和 `op-btn-chat` 两个类。
+  BOSS 部分版本/部分岗位只渲染 `class="op-btn-chat"`（或 `button`），于是 `findChatButton` 一个都找不到，
+  等待必然超时。现在改为 `a.op-btn-chat, button.op-btn-chat, a.op-btn.op-btn-chat` 并去重。
+- 主因二：按钮身份只认 `ka` / `href` 里包含 `encryptJobId`。按钮不带这两个属性、或换了加密参数名时，
+  即使右侧标题已经匹配上目标岗位，也会被判成"没有沟通按钮"。现在详情区**唯一**的沟通按钮即视为目标按钮
+  （列表卡片里的同名按钮先被 `.job-card-box / .job-list-box` 排除，不会抢占）。
+- 详情一直切不过去时不再 `fatal` 停掉整轮：先记一份现场快照（`job_detail_wait_timeout`：是否有详情容器、
+  详情标题、目标标题、可见沟通按钮列表、当前弹窗类型），再滚回卡片重试一次点击 + 重新等详情，
+  仍然失败就按 `skipped_detail_timeout` 跳过这一个岗位，继续下一个。
+- 首次等待上限从 `waitTimeout`（默认 5s）提到至少 6s；重试轮到 4s，给慢网络留余量。
+
 ## v0.4.6（修「沟通过的人匹配不到会话，直接跳过」）
 
 - 主因：`findConversation` 在最高分并列时一律 `return null`。同公司有多个 HR / 多个岗位时，
