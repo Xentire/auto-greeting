@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.4.4
+// @version      0.4.5
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.4.4',
+    version: '0.4.5',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -253,6 +253,8 @@
     // 消息页自动监听状态：manualStop 用来记住“用户按过停止”，刷新页面也不再自动接管。
     inboxWatchActive: false,
     inboxWatchManualStop: false,
+    // 本次 processNextCard 是否真的点过「沟通」：决定后面走面板间隔还是短抖动。
+    pendingJobDelay: false,
     statusLock: null,
     companyFilterEdited: false,
     configFormTouched: false,
@@ -5596,6 +5598,7 @@
             break;
           }
 
+          runtime.pendingJobDelay = false;
           const processed = await this.processNextCard(state);
           if (processed === 'navigating') return;
           if (processed === 'done') {
@@ -5604,6 +5607,16 @@
             if (refreshed) return;
             this.stop('没有更多符合条件的岗位');
             break;
+          }
+
+          // 真正点过沟通（只沟通模式就是不跳页的那条路径）：必须按面板设置的间隔走，
+          // 并且保留长休息概率。以前这里只有 250~900ms 抖动，所以只沟通模式点得飞快。
+          if (runtime.pendingJobDelay) {
+            runtime.pendingJobDelay = false;
+            const delaySeconds = nextAutomationDelaySeconds();
+            UI.setStatus(`已沟通，等待 ${delaySeconds} 秒后继续下一个岗位...`, 'info');
+            await this.waitBetweenJobs(delaySeconds);
+            continue;
           }
 
           // 这里只发生在跳过/过滤后的下一次扫描，中间没有真实沟通，用短抖动即可，避免空等拖慢筛选。
@@ -5622,6 +5635,17 @@
         const state = RunState.load();
         UI.setRunning(Boolean(state && state.active && !runtime.stopRequested));
       }
+    },
+
+    // 两次真实沟通之间的等待。分段 sleep 并每段检查停止标记：
+    // 间隔可能有几十秒（长休息），按停止后不该再傻等。
+    async waitBetweenJobs(seconds) {
+      const deadline = Date.now() + Math.max(0, Number(seconds) || 0) * 1000;
+      while (Date.now() < deadline) {
+        if (runtime.stopRequested) return false;
+        await sleep(Math.min(500, Math.max(50, deadline - Date.now())));
+      }
+      return !runtime.stopRequested;
     },
 
     // 处理下一个未扫描岗位：岗位标识负责去重，滚动窗口只负责提供当前可点击的 DOM 卡片。
@@ -5790,6 +5814,9 @@
     async communicateListOnly(job, chatButton, cardDomInfo, cursorIndex, scanKey, buttonText) {
       // 不允许多开标签页：这条路径必须在当前页完成，且不能离开列表。
       clickElement(chatButton);
+      // 点过沟通就标记一下：外层循环据此套用面板设置的最小/最大间隔（含长休息），
+      // 否则只沟通模式会退化成 250~900ms 的短抖动，看起来就是"点得特别快"。
+      runtime.pendingJobDelay = true;
       logDebugEvent('list_only_clicked', {
         cursorIndex,
         job: summarizeJobForDebug(job),
@@ -5848,6 +5875,9 @@
           imageOnly: false,
           pendingJob: null,
           pendingRawJob: null,
+          // 只沟通模式没有 finishPlatformGreeting 帮忙累加，这里自己记一次，
+          // 否则「最大沟通数」永远不会触发。
+          sentCount: Number(state.sentCount || 0) + 1,
         },
       )));
       // 叫醒消息页的监听器：它读到这条记录就会自己去补图片和追加语句。
