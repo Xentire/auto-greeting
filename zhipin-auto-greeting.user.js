@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.4.5
+// @version      0.4.6
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.4.5',
+    version: '0.4.6',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -4753,6 +4753,27 @@
     return String(element.textContent || '').replace(/\s+/g, ' ').trim();
   }
 
+  // 双向包含：公司名/岗位名经常一边带城市或后缀、另一边是简称，单向 includes 会漏。
+  function includesEither(a, b) {
+    if (!a || !b) return false;
+    return a.includes(b) || b.includes(a);
+  }
+
+  // HR 名核心部分：去掉「王女士」「李先生」「HR张」里的称呼，抹平写法差异。
+  function normalizeBossNameCore(name) {
+    const text = normalizeText(name).replace(/[（(].*?[)）]/g, '');
+    if (!text) return '';
+    return text.replace(/(女士|先生|小姐|同学|老师|经理|主管|总监|老板|招聘者|招聘|人事|HR)/gi, '').trim() || text;
+  }
+
+  // 公司主体：去掉城市前缀和「有限公司」这类后缀，让"星野"和"武汉星野科技有限公司"能对上。
+  function normalizeCompanyCore(name) {
+    let text = normalizeText(name).replace(/[（(].*?[)）]/g, '');
+    if (!text) return '';
+    text = text.replace(/^(北京|上海|广州|深圳|杭州|武汉|成都|南京|西安|苏州|长沙|郑州|重庆|天津|合肥|厦门|青岛|济南|大连|宁波|无锡|福州|东莞|佛山|珠海|中山|嘉兴|昆山)/, '');
+    return text.replace(/(股份有限公司|有限责任公司|有限公司|集团|公司)$/, '').trim() || text;
+  }
+
   // 消息页批量补发：把招聘页「只沟通」留下的岗位，按沟通时间从早到晚逐个补图片 + 追加语句。
   // 队列来自 IndexedDB 里的 greeted_pending_resume 记录（含 greetedAt），所以天然就是“最近这段时间的沟通”。
   // 会话定位依赖 BOSS 消息页结构：会话项 ul[role=group] li[role=listitem] 内含 .friend-content-warp，
@@ -4869,64 +4890,118 @@
     },
 
     // 读会话列表；BOSS 的会话项是 li[role=listitem]，正文包在 .friend-content-warp 里。
+    // 每个字段都给兜底选择器：BOSS 改类名时至少还能靠剩下的字段命中，
+    // 不至于整批都"匹配不到这个人"。
     getConversations() {
       const nodes = Array.from(document.querySelectorAll('ul[role="group"] li[role="listitem"]'));
       return nodes
         .filter((node) => node.querySelector('.friend-content-warp'))
-        .map((node) => ({
-          node,
-          name: normalizeText(textOf(node.querySelector('.name-text'))),
-          company: normalizeText(textOf(node.querySelector('.name-box span:nth-child(2)'))),
-          jobName: normalizeText(textOf(node.querySelector('.job-name'))),
-        }));
+        .map((node) => {
+          const nameBox = node.querySelector('.name-box');
+          const nameSpans = nameBox ? Array.from(nameBox.querySelectorAll('span')) : [];
+          return {
+            node,
+            name: normalizeText(textOf(node.querySelector('.name-text'))) || normalizeText(textOf(nameSpans[0])),
+            company: normalizeText(textOf(nameSpans[1])) || normalizeText(textOf(node.querySelector('[class*="company"]'))),
+            jobName: normalizeText(textOf(node.querySelector('.job-name'))) || normalizeText(textOf(node.querySelector('[class*="position"]'))),
+            // 整条会话的文本：只在其它字段都没命中时兜底，权重最低。
+            raw: normalizeText(textOf(node)),
+          };
+        });
     },
 
-    // 用 HR 名 + 公司 + 岗位名打分匹配，分数相同取靠前（最近的会话）。
-    // 最高分并列说明没法确定是哪个会话：宁可不发，也不能把简历发给别的 HR。
+    // 打分匹配：HR 名 4（核心名 3）/ 岗位名 3 / 公司主体 2 / 整条会话文本兜底 1。
+    // 分数相同才算"并列"，并列的处理见下面——以前一律放弃，就是"沟通过的人被直接跳过"的主因。
     findConversation(record) {
       const items = this.getConversations();
       if (!items.length) return null;
 
-      const company = normalizeText(record.company);
       const bossName = normalizeText(record.bossName);
+      const bossCore = normalizeBossNameCore(bossName);
+      const company = normalizeCompanyCore(record.company);
       const jobName = normalizeText(record.jobName);
 
       const scored = items.map((item) => {
         let score = 0;
-        if (bossName && item.name && (item.name.includes(bossName) || bossName.includes(item.name))) score += 4;
-        if (company && item.company && (item.company.includes(company) || company.includes(item.company))) score += 2;
-        if (jobName && item.jobName && (item.jobName.includes(jobName) || jobName.includes(item.jobName))) score += 1;
+        if (bossName && item.name && includesEither(item.name, bossName)) {
+          score += 4;
+        } else if (bossCore && bossCore.length >= 2 && includesEither(normalizeBossNameCore(item.name), bossCore)) {
+          // "王女士" 和 "陈静女士" 这类写法差异：只比核心名，且核心名至少两个字，
+          // 免得一个姓就匹配到同公司的其它 HR。
+          score += 3;
+        }
+        if (jobName && item.jobName && includesEither(item.jobName, jobName)) score += 3;
+        if (company && includesEither(normalizeCompanyCore(item.company), company)) score += 2;
+        if (!score && item.raw) {
+          const rawHit = (company && item.raw.includes(company)) || (jobName && item.raw.includes(jobName));
+          if (rawHit) score += 1;
+        }
         return { item, score };
       }).filter((entry) => entry.score > 0);
 
       if (!scored.length) return null;
-      scored.sort((a, b) => b.score - a.score);
 
-      if (scored.length > 1 && scored[1].score === scored[0].score) {
+      // 稳定排序：同分保持列表原顺序，而 BOSS 是按最近消息倒序排的，越靠前越新。
+      scored.sort((a, b) => b.score - a.score);
+      const best = scored.filter((entry) => entry.score === scored[0].score);
+      if (best.length === 1) return best[0].item;
+
+      const candidateSummary = best.slice(0, 4).map((entry) => ({
+        name: entry.item.name,
+        company: entry.item.company,
+        jobName: entry.item.jobName,
+      }));
+
+      // 记录里有 HR 名，却一个候选都没命中名字 → 列表里这个人大概率真的不在，
+      // 或者同公司有多个同名会话，选谁都可能发错。
+      if (bossName) {
         logDebugEvent('inbox_conversation_ambiguous', {
           jobKey: record.jobKey,
+          reason: 'name_not_matched',
+          bossName,
           score: scored[0].score,
-          candidates: scored.filter((entry) => entry.score === scored[0].score)
-            .slice(0, 4)
-            .map((entry) => ({ name: entry.item.name, company: entry.item.company })),
+          candidates: candidateSummary,
         }, 'warn');
         return null;
       }
 
-      return scored[0].item;
+      // 记录里没有 HR 名时只能靠公司/岗位名，同公司多个会话分不出来。
+      // 刚沟通完的会话一定排在列表最前面，所以只对"最近 15 分钟内的沟通"取最靠前那条。
+      const greetedAtMs = this.timeOf(record);
+      const freshEnough = greetedAtMs > 0 && Date.now() - greetedAtMs <= 15 * 60000;
+      if (!freshEnough || best.length > 3) {
+        logDebugEvent('inbox_conversation_ambiguous', {
+          jobKey: record.jobKey,
+          reason: freshEnough ? 'too_many_candidates' : 'stale_record',
+          score: scored[0].score,
+          candidates: candidateSummary,
+        }, 'warn');
+        return null;
+      }
+
+      logDebugEvent('inbox_conversation_picked_recent', {
+        jobKey: record.jobKey,
+        score: scored[0].score,
+        picked: candidateSummary[0],
+        candidates: candidateSummary,
+      }, 'warn');
+      return best[0].item;
     },
 
-    // 会话多时 BOSS 只渲染可视区域：找不到就把列表往下滚，触发下一批渲染再找。
+    // 会话多时 BOSS 只渲染可视区域：找不到就往下滚，触发下一批渲染再找。
+    // 判断"滚不动"要看最后一个会话项的文本，不能看数量——虚拟列表会回收节点，数量一直不变。
     async locateConversation(record) {
       let target = this.findConversation(record);
-      for (let attempt = 0; attempt < 3 && !target; attempt += 1) {
+      let previousTail = '';
+      for (let attempt = 0; attempt < 4 && !target; attempt += 1) {
         const items = this.getConversations();
         if (!items.length) break;
-        const last = items[items.length - 1].node;
+        const tailKey = textOf(items[items.length - 1].node).slice(0, 120);
+        if (attempt > 0 && tailKey === previousTail) break;
+        previousTail = tailKey;
         // 用 scrollIntoView 而不是改 scrollTop：滚动容器由 BOSS 决定，改错了就完全不动。
-        last.scrollIntoView({ block: 'end' });
-        await sleep(800);
-        if (this.getConversations().length <= items.length) break;
+        items[items.length - 1].node.scrollIntoView({ block: 'end' });
+        await sleep(700);
         target = this.findConversation(record);
       }
       return target;
@@ -4979,10 +5054,12 @@
           bossName: record.bossName,
         }, 'warn');
         if (!opts.quiet || attempts >= 3) {
+          // 把当时用的匹配依据一起显示出来：用户能立刻看出是"名字不对"还是"公司不对"。
+          const wanted = `${record.bossName || 'HR'}（${record.company || '公司未知'}${record.jobName ? ' / ' + record.jobName : ''}）`;
           UI.setStatus(
             attempts >= 3
-              ? `消息列表里始终没出现 ${record.bossName || record.company || '该岗位'} 的会话，刷新一下消息页再试`
-              : `消息列表里还没出现 ${record.bossName || record.company || '该岗位'} 的会话，稍后重试`,
+              ? `${wanted} 连续 ${attempts} 轮没匹配到会话：可能不在当前列表，或同公司有多个会话分不清，刷新消息页再试`
+              : `${wanted} 的会话还没匹配上，先跳过，稍后重试`,
             'warn',
           );
         }

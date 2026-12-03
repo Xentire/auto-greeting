@@ -325,6 +325,78 @@
     `;
     const ambiguous = api.inboxFindConversation({ bossName: '王女士', company: '某某科技', jobName: '' });
     assert('会话并列时拒绝匹配', ambiguous === null, JSON.stringify(ambiguous));
+
+    // 18. 写法差异要能容忍：公司带城市和后缀、HR 名带称呼。
+    clearStage();
+    stage.innerHTML = `
+      <ul role="group">
+        <li role="listitem">
+          <div class="friend-content-warp">
+            <div class="figure"></div>
+            <div class="name-box"><span class="name-text">陈静女士</span><span>武汉星野科技有限公司</span></div>
+          </div>
+        </li>
+        <li role="listitem">
+          <div class="friend-content-warp">
+            <div class="figure"></div>
+            <div class="name-box"><span class="name-text">李强先生</span><span>云栖网络</span></div>
+          </div>
+        </li>
+      </ul>
+    `;
+    const companyFull = api.inboxFindConversation({ bossName: '', company: '星野', jobName: '' });
+    assert('公司全称与简称能对上', companyFull && companyFull.name === '陈静女士', JSON.stringify(companyFull));
+
+    // 两边称呼写法不同（女士 / 老师）时按核心名匹配；单个姓不算，避免匹配到同公司其它 HR。
+    clearStage();
+    stage.innerHTML = `
+      <ul role="group">
+        <li role="listitem">
+          <div class="friend-content-warp">
+            <div class="figure"></div>
+            <div class="name-box"><span class="name-text">陈静老师</span><span>武汉星野科技有限公司</span></div>
+          </div>
+        </li>
+      </ul>
+    `;
+    const nameByCore = api.inboxFindConversation({ bossName: '陈静女士', company: '', jobName: '' });
+    assert('称呼不同但核心名相同能匹配', nameByCore && nameByCore.name === '陈静老师', JSON.stringify(nameByCore));
+    const surnameOnly = api.inboxFindConversation({ bossName: '王女士', company: '', jobName: '' });
+    assert('只对得上姓氏时不臆测', surnameOnly === null, JSON.stringify(surnameOnly));
+
+    // 19. 记录里没有 HR 名、同公司多个会话：最近 15 分钟内的沟通按"列表最前=最近"选一个。
+    clearStage();
+    stage.innerHTML = `
+      <ul role="group">
+        <li role="listitem">
+          <div class="friend-content-warp">
+            <div class="figure"></div>
+            <div class="name-box"><span class="name-text">张三</span><span>某某科技</span></div>
+          </div>
+        </li>
+        <li role="listitem">
+          <div class="friend-content-warp">
+            <div class="figure"></div>
+            <div class="name-box"><span class="name-text">李四</span><span>某某科技</span></div>
+          </div>
+        </li>
+      </ul>
+    `;
+    const pickedRecent = api.inboxFindConversation({
+      bossName: '',
+      company: '某某科技',
+      jobName: '',
+      greetedAt: new Date().toISOString(),
+    });
+    assert('无 HR 名时并列取最近的会话', pickedRecent && pickedRecent.name === '张三', JSON.stringify(pickedRecent));
+
+    const staleAmbiguous = api.inboxFindConversation({
+      bossName: '',
+      company: '某某科技',
+      jobName: '',
+      greetedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    });
+    assert('陈旧记录并列时仍拒绝匹配', staleAmbiguous === null, JSON.stringify(staleAmbiguous));
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }
