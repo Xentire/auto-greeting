@@ -158,6 +158,9 @@ CHANGELOG.md                      版本记录
 # 语法检查
 node --check zhipin-auto-greeting.user.js
 
+# 静态检查：对象方法漏写 this. 导致的 "xxx is not defined"（node --check 查不出来）
+node tests/check-undefined-methods.mjs
+
 # 回归测试（需要本机 Chrome 或 Edge，可用 CHROME_PATH 指定路径）
 node tests/run-dialog-tests.mjs
 ```

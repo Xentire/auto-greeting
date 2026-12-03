@@ -2,6 +2,14 @@
 
 版本号同时写入脚本头的 `@version` 和代码里的 `APP.version`，面板副标题会显示当前版本。
 
+## v0.4.2
+
+- 修复 v0.4.1 的致命错误：`communicateListOnly()` 里调用 `waitForListOnlyOutcome()` 漏了 `this.`，
+  运行时抛 `waitForListOnlyOutcome is not defined`，导致「招聘页只沟通」一点就失败。
+  该方法定义在 `Automation` 对象上，裸调用找不到，`node --check` 也查不出来。
+- 新增 `tests/check-undefined-methods.mjs`：文本级扫描「对象方法被当普通函数裸调用」的位置，
+  输出行号和定义位置，CI/本地跑一遍即可拦住这类 `is not defined`。
+
 ## v0.4.1（消息页批量补发 · 第二阶段）
 
 - 新增消息页批量补发：停在 `/web/geek/chat` 点「开始」，把队列里「已沟通、待发简历」的岗位按沟通时间

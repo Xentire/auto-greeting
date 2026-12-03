@@ -31,6 +31,7 @@
 - `zhipin-devtools-unlock.user.js`：本地调试辅助脚本，用于降低页面反调试逻辑对 DevTools 的干扰。
 - `tests/dialog-tests.js`：平台弹窗识别的浏览器侧回归测试。
 - `tests/run-dialog-tests.mjs`：测试入口，无依赖，使用本机 Chrome/Edge 运行。
+- `tests/check-undefined-methods.mjs`：静态检查，找漏写 `this.` 的对象方法调用。
 - `README.md`：面向用户的简要说明。
 - `AGENTS.md`：面向 AI 维护者的项目上下文和约束。
 
@@ -40,6 +41,10 @@
 
 - 运行 `node tests/run-dialog-tests.mjs`，需要本机 Chrome 或 Edge（也可用 `CHROME_PATH` 指定）。
 - 测试页通过 `file://` 加载真实 userscript，覆盖“已向BOSS发送消息”、沟通次数提醒、硬限制和普通内容误判等场景。
+- 运行 `node tests/check-undefined-methods.mjs`：静态扫描「对象方法被当普通函数裸调用」（漏 `this.`）。
+  `node --check` 只查语法，这类错误语法合法、运行时才抛 `xxx is not defined`，自动化主流程又不在浏览器用例覆盖范围内，
+  必须靠它拦。v0.4.0 的 `waitForListOnlyOutcome is not defined` 就是这样漏到线上的。
+- 改完脚本三件套都跑一遍：`node --check` + 静态检查 + 浏览器用例。
 
 
 
