@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.3.8
+// @version      0.3.9
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.3.8',
+    version: '0.3.9',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -125,6 +125,9 @@
     fastReplies: [],
     textSource: 'text',
     customText: APP.defaultGreetingText,
+    // 是否由脚本发送招呼语文本（放在简历图片之前）。
+    // 关闭时脚本不写任何文本，只发简历图片和图片后的追加语句，招呼语交给 BOSS 自动打招呼。
+    sendGreetingText: true,
     // 自定义接口配置：可从外部接口生成问候语，支持参数/请求头/请求体模板。
     customApiUrl: '',
     customApiMethod: 'GET',
@@ -374,6 +377,8 @@
     next.randomBreakMin = Math.max(1, Number(next.randomBreakMin) || DEFAULT_CONFIG.randomBreakMin);
     next.randomBreakMax = Math.max(next.randomBreakMin, Number(next.randomBreakMax) || DEFAULT_CONFIG.randomBreakMax);
     next.resumeImageEnabled = Boolean(next.resumeImageEnabled);
+    // 招呼语发送默认开启：缺字段（老配置）按 true 处理，只有显式 false 才关闭。
+    next.sendGreetingText = next.sendGreetingText !== false;
     // 新标签页发送默认开启：缺字段（老配置）时按 true 处理，只有显式 false 才关闭。
     next.workerTabMode = next.workerTabMode !== false;
     // 追加文本保留换行，避免和公司名归一化共用会压平换行的 normalizeText。
@@ -2816,6 +2821,7 @@
             </div>
 
             <div class="za-image-block">
+              <label class="za-check"><input data-field="sendGreetingText" type="checkbox"> 发送我设置的招呼语（在简历图片之前）</label>
               <label class="za-check"><input data-field="resumeImageEnabled" type="checkbox"> 打招呼后自动发送简历图片</label>
               <div class="za-image-actions">
                 <input data-role="resumeImageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
@@ -2830,7 +2836,7 @@
               <div class="za-hint za-image-result" data-role="resumeImageResult" hidden></div>
               <label class="za-label">图片后追加一句话（留空则只发图片）</label>
               <textarea data-field="resumeImageFollowUpText" rows="2" placeholder="支持 {jobName}、{company} 等占位符，例如：简历已附上，期待您的回复～"></textarea>
-              <p class="za-hint">开启后固定发送三步：招呼语文本 → 一张简历图片 → 下方追加语句。只有检测到平台已自动发过招呼语（“已向BOSS发送消息”弹窗）时才跳过文本，避免两条招呼。图片只保存在本机浏览器 IndexedDB；若平台限制发图，会在面板显示原因，不影响已发出的招呼语。</p>
+              <p class="za-hint">勾选「发送我设置的招呼语」时固定三步：招呼语文本 → 一张简历图片 → 下方追加语句；取消勾选则只发简历图片和追加语句（把招呼语交给 BOSS 自动打招呼）。无论哪种情况，检测到平台已自动发过招呼语（“已向BOSS发送消息”弹窗）都会跳过文本，避免两条招呼。图片只保存在本机浏览器 IndexedDB；若平台限制发图，会在面板显示原因，不影响已发出的招呼语。</p>
             </div>
           </section>
 
@@ -4521,17 +4527,23 @@
   const GreetingService = {
     // 根据当前配置解析最终问候语，并走统一发送流程。
     // 开启简历图片后固定三步：招呼语文本 -> 简历图片 -> 追加文本。
-    // 唯一例外是平台已经自动发过招呼语（检测到“已向BOSS发送消息”弹窗），此时跳过文本避免两条招呼。
+    // 两种跳过文本的情况：
+    //   1. 用户取消勾选「发送我设置的招呼语」（sendGreetingText=false），招呼语交给平台；
+    //   2. 平台已经自动发过招呼语（检测到“已向BOSS发送消息”弹窗），再发就是两条。
     async sendCurrent(job) {
+      const textEnabled = Boolean(config.sendGreetingText);
+
       if (config.resumeImageEnabled) {
         await waitForChatReady(job);
 
         const runState = RunState.load() || {};
         // 平台已经自动发过招呼语时不能再补文本，否则同一岗位会出现两条招呼。
         const platformAlreadyGreeted = Boolean(runState.platformGreetingSent);
-        const resolved = platformAlreadyGreeted
-          ? { messageType: 'platformGreeting', text: '' }
-          : await this.resolveGreetingText(job);
+        const resolved = !textEnabled
+          ? { messageType: 'imageOnly', text: '' }
+          : platformAlreadyGreeted
+            ? { messageType: 'platformGreeting', text: '' }
+            : await this.resolveGreetingText(job);
 
         if (resolved.text) {
           const beforeSend = await sendChatTextByEnter(resolved.text);
@@ -4543,9 +4555,19 @@
           messageType: resolved.messageType,
           messagePreview: resolved.text
             ? resolved.text.slice(0, 120)
-            : platformAlreadyGreeted
-              ? 'BOSS 已自动发送招呼语，脚本仅补发简历图片'
-              : '未配置招呼语，仅补发简历图片',
+            : !textEnabled
+              ? '未勾选发送招呼语，仅发简历图片与追加语句'
+              : platformAlreadyGreeted
+                ? 'BOSS 已自动发送招呼语，脚本仅补发简历图片'
+                : '未配置招呼语，仅补发简历图片',
+        };
+      }
+
+      // 没开图片又关了招呼语：没有可发送的内容，直接返回，避免空转一整个岗位。
+      if (!textEnabled) {
+        return {
+          messageType: 'imageOnly',
+          messagePreview: '未勾选发送招呼语，且未开启简历图片，本岗位不发送任何内容',
         };
       }
 
@@ -9760,15 +9782,21 @@
       }
     }
 
-    if (config.greetingMode === 'customText' && config.textSource === 'text' && !normalizeMessageText(config.customText)) {
+    // 招呼语和简历图片都关掉时，点沟通后不会发出任何内容，直接拦住，避免白跑一轮。
+    if (!config.sendGreetingText && !config.resumeImageEnabled) {
+      return '「发送我设置的招呼语」和「打招呼后自动发送简历图片」至少开启一个，否则点沟通后不会发送任何内容';
+    }
+
+    // 关闭招呼语发送后，文本配置不再参与运行，也就不必校验。
+    if (config.sendGreetingText && config.greetingMode === 'customText' && config.textSource === 'text' && !normalizeMessageText(config.customText)) {
       return '自定义文本不能为空';
     }
 
-    if (config.greetingMode === 'customText' && config.textSource === 'api' && !config.customApiUrl) {
+    if (config.sendGreetingText && config.greetingMode === 'customText' && config.textSource === 'api' && !config.customApiUrl) {
       return '自定义文本接口不能为空';
     }
 
-    if (config.greetingMode === 'customText' && config.textSource === 'api') {
+    if (config.sendGreetingText && config.greetingMode === 'customText' && config.textSource === 'api') {
       try {
         parseKeyValueConfig(config.customApiParams, 'URL 参数');
         parseKeyValueConfig(config.customApiHeaders, '请求头');
