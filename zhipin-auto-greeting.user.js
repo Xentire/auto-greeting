@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.3.11
+// @version      0.4.0
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.3.11',
+    version: '0.4.0',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -142,6 +142,9 @@
     // 新标签页发送：点沟通让 BOSS 在新标签页打开聊天，由该标签页完成发送后自关，
     // 岗位列表页全程不跳转，筛选条件与求职期望不会丢。
     workerTabMode: true,
+    // 只沟通模式：招聘页只点「沟通」（依靠 BOSS 自动打招呼发招呼语 + 弹窗留在此页），
+    // 绝不进入聊天页；图片和追加语句统一留给消息页批量补发。
+    listOnlyMode: true,
     // 当前列表扫完后是否整页刷新续跑；刷新次数上限 0 表示不限制。
     autoRefreshOnExhausted: true,
     maxListRefresh: 5,
@@ -386,6 +389,8 @@
     next.sendGreetingText = next.sendGreetingText !== false;
     // 新标签页发送默认开启：缺字段（老配置）时按 true 处理，只有显式 false 才关闭。
     next.workerTabMode = next.workerTabMode !== false;
+    // 只沟通模式默认开启：缺字段按 true 处理。
+    next.listOnlyMode = next.listOnlyMode !== false;
     // 追加文本保留换行，避免和公司名归一化共用会压平换行的 normalizeText。
     next.resumeImageFollowUpText = normalizeMessageText(next.resumeImageFollowUpText);
 
@@ -2855,8 +2860,10 @@
           <section class="za-section" data-feature-section="strategy">
             <h3>运行策略</h3>
             <label class="za-check"><input data-field="skipContacted" type="checkbox"> 跳过已沟通 HR</label>
+            <label class="za-check"><input data-field="listOnlyMode" type="checkbox"> 招聘页只沟通不跳转（图片和追加语句留给消息页补发）</label>
+            <p class="za-hint">开启后招聘页只点「沟通」，靠 BOSS 自动打招呼发招呼语，平台弹「已向BOSS发送消息」时脚本点「留在本页」，全程不离开岗位列表，筛选条件和求职期望不会丢。图片和追加语句请在消息页点「开始」批量补发。<b>需要先在 BOSS 设置里打开「自动打招呼」</b>，否则点沟通仍会跳转。</p>
             <label class="za-check"><input data-field="workerTabMode" type="checkbox"> 聊天页用新标签页发送（岗位列表不跳转）</label>
-            <p class="za-hint">开启后脚本点「沟通」时让 BOSS 在新标签页打开聊天，由那个标签页发完招呼语/图片/追加语句后自动关闭；岗位列表页全程不跳转，筛选条件、求职期望和滚动位置都不会丢。关闭则回到“同标签页往返”的老流程。</p>
+            <p class="za-hint">上一版的发送方式：点沟通时让 BOSS 在新标签页打开聊天，由那个标签页发完自动关闭。开启上面的「只沟通模式」后本项不再生效。</p>
             <label class="za-check"><input data-field="collectGreetedJobs" type="checkbox"> 收集已打招呼岗位信息</label>
             <label class="za-check"><input data-field="ignoreListRefresh" type="checkbox"> 无视列表刷新</label>
             <label class="za-check"><input data-field="autoRefreshOnExhausted" type="checkbox"> 列表耗尽后自动刷新</label>
@@ -4682,6 +4689,12 @@
         return;
       }
 
+      // 只沟通模式下，消息页的批量补发还没接上：先明确提示，别让它在聊天页空等岗位卡片超时。
+      if (config.listOnlyMode && isChatPage()) {
+        this.fatal('这是消息页：请回到岗位列表页点「开始」沟通岗位，消息页补发功能将在下一版接上');
+        return;
+      }
+
       UI.setRunning(true);
       UI.setStatus('正在准备自动沟通...', 'info');
 
@@ -4983,6 +4996,14 @@
           return;
         }
 
+        // 只沟通模式下不应该出现在聊天页（除非用户手动点进来）：回岗位列表继续，别在聊天页空等。
+        if (config.listOnlyMode && isChatPage()) {
+          runtime.automationLoopActive = true;
+          UI.setStatus('检测到停留在聊天页，正在返回岗位列表...', 'warn');
+          await this.completeReturnToList(state, reason || 'list-only-stray-chat');
+          return;
+        }
+
         this.runListLoop(reason);
       } catch (error) {
         runtime.automationLoopActive = false;
@@ -5207,6 +5228,99 @@
       return 'processed';
     },
 
+    // 只沟通模式：点「沟通」→ 平台自动发招呼语并弹「已向BOSS发送消息」→ 点「留在本页」→ 留在列表页。
+    // 图片和追加语句不在这里发，岗位记为待补发，由消息页按时间顺序补。
+    async communicateListOnly(job, chatButton, cardDomInfo, cursorIndex, scanKey, buttonText) {
+      // 不允许多开标签页：这条路径必须在当前页完成，且不能离开列表。
+      clickElement(chatButton);
+      logDebugEvent('list_only_clicked', {
+        cursorIndex,
+        job: summarizeJobForDebug(job),
+        chatButtonText: buttonText,
+        chatLinkHref: findChatLinkHref(chatButton),
+      });
+
+      const outcome = await waitForListOnlyOutcome();
+      if (outcome.reason === 'stopped') return 'processed';
+
+      if (outcome.reason === 'navigated') {
+        // 点完还是跳到聊天页：说明 BOSS 的自动打招呼没生效，这个模式没法保证“只沟通”。
+        UI.renderResumeImageResult(false, '点沟通后仍跳转到聊天页');
+        logDebugEvent('list_only_navigated', {
+          job: summarizeJobForDebug(job),
+          href: location.href,
+        }, 'warn');
+        this.pause('还是跳转到聊天页了：请先在 BOSS 设置里打开「自动打招呼」（招呼语可填你常用那句），然后重新启动');
+        return 'processed';
+      }
+
+      if (outcome.reason === 'hard_limit') {
+        throw createPauseError(formatBossDialogPauseMessage(outcome.dialog));
+      }
+
+      // 沟通成立：记录为“已打招呼、待补发图片与追加语句”，消息页按这个状态和时间捞出来处理。
+      await Database.saveJobRecord(job, {
+        status: 'greeted_pending_resume',
+        listIndex: cursorIndex,
+        greetedAt: nowIso(),
+        chatButtonText: buttonText,
+        platformGreeting: outcome.reason === 'greeting_sent',
+        pageUrl: location.href,
+      });
+
+      UI.setStatus(
+        outcome.reason === 'greeting_sent'
+          ? `已沟通（平台已发招呼语），待消息页补发图片：${job.jobName || ''}`
+          : `已点击沟通，未检测到平台弹窗，请确认 BOSS「自动打招呼」已开启：${job.jobName || ''}`,
+        outcome.reason === 'greeting_sent' ? 'info' : 'warn',
+      );
+      if (outcome.reason !== 'greeting_sent') {
+        logDebugEvent('list_only_no_dialog', {
+          job: summarizeJobForDebug(job),
+          chatButtonText: buttonText,
+          href: location.href,
+        }, 'warn');
+      }
+
+      const state = Object.assign({}, RunState.load() || {}, { pendingJobKey: scanKey });
+      RunState.patch(buildProcessedJobPatch(state, job, cardDomInfo, Object.assign(
+        captureJobListPosition(job),
+        {
+          pendingJobKey: '',
+          platformGreetingSent: false,
+          imageOnly: false,
+          pendingJob: null,
+          pendingRawJob: null,
+        },
+      )));
+      scrollAheadByJobKey(scanKey);
+      return 'processed';
+    },
+
+    // 等待“只沟通”的结果：优先看到平台招呼语弹窗（点“留在本页”），其次判断是否被导航走。
+    async waitForListOnlyOutcome(timeoutMs) {
+      const deadline = Date.now() + Math.max(2500, Number(timeoutMs || 0) || getWaitTimeout() * 1000);
+
+      while (Date.now() < deadline) {
+        if (runtime.stopRequested) return { reason: 'stopped' };
+        if (isChatPage()) return { reason: 'navigated' };
+
+        const dialog = findBossPlatformDialog();
+        if (dialog && dialog.kind === 'hard_limit') return { reason: 'hard_limit', dialog };
+        if (dialog && dialog.kind === 'greeting_sent') {
+          // 复用现有弹窗处理：点主动作「留在本页」，不进入聊天页。
+          inspectBossPlatformDialog({ dismissSoft: true });
+          return { reason: 'greeting_sent', dialog };
+        }
+        if (dialog && dialog.kind === 'soft_reminder') {
+          inspectBossPlatformDialog({ dismissSoft: true });
+        }
+        await sleep(200);
+      }
+
+      return { reason: isChatPage() ? 'navigated' : 'no_dialog' };
+    },
+
     // 单个岗位的沟通流程：选中卡片、补详情、保存 clicked、点击沟通按钮。
     async communicateWithCard(card, job, cursorIndex, initialDomInfo) {
       // 停止是在异步流程中间按下的：这里先拦一道，别让“补详情”结束时又去点沟通。
@@ -5342,6 +5456,11 @@
 
       // 真正点击沟通前的最后一道闸：补详情可能花好几秒，期间用户可能已经按了停止。
       if (runtime.stopRequested) return 'processed';
+
+      // 只沟通模式：点完沟通就留在列表页，图片和追加语句交给消息页补发。
+      if (config.listOnlyMode) {
+        return this.communicateListOnly(job, chatButton, cardDomInfo, cursorIndex, scanKey, buttonText);
+      }
 
       // 点击沟通前保存岗位和列表现场；本轮固定的 listUrl 不得被详情或聊天路由覆盖。
       const currentListState = RunState.load() || {};
