@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.4.3
+// @version      0.4.4
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.4.3',
+    version: '0.4.4',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -56,6 +56,8 @@
     // 跨标签页通知：招聘页沟通成功后写一下这个 key，同源的其它标签页会收到 storage 事件。
     // 消息页的监听器靠它立刻醒来补发，不必干等轮询。
     inboxPingKey: '__zhipin_auto_greeting_inbox_ping__',
+    // 最近一次停止/暂停的现场（原因、时间、标签页、阶段）。排查「跑着跑着停了」全靠它。
+    lastStopKey: '__zhipin_auto_greeting_last_stop__',
     debugEnabledKey: '__zhipin_auto_greeting_debug_enabled__',
     debugEventsKey: '__zhipin_auto_greeting_debug_events__',
     maxDebugEvents: 300,
@@ -288,6 +290,28 @@
   // 同一时间点装好新标签页守卫，保证后面所有脚本点击都在守卫窗口内。
   installNewTabGuard();
 
+  // 面板空闲时把「上一次为什么停」补到状态栏：用户经常是过一会儿才回来看，
+  // 那时候原来的提示已经被别的状态覆盖了，于是只觉得「跑着跑着就停了」。
+  function renderLastStopHint() {
+    setTimeout(() => {
+      const state = RunState.load() || {};
+      if (state.active || runtime.inboxWatchActive || runtime.automationLoopActive) return;
+
+      let last = null;
+      try {
+        last = JSON.parse(localStorage.getItem(APP.lastStopKey) || 'null');
+      } catch (_) {}
+      if (!last || !last.reason) return;
+
+      const at = Date.parse(last.at);
+      // 两小时前的旧记录不再提示，否则每次开页面都在说同一件事。
+      if (!at || Date.now() - at > 2 * 60 * 60 * 1000) return;
+
+      const time = new Date(at).toLocaleTimeString('zh-CN', { hour12: false });
+      UI.setStatus(`上次停止 ${time}：${last.reason}`, 'warn');
+    }, 1800);
+  }
+
   // 在允许的页面挂载面板，并在刷新/跳转后尝试恢复未完成的自动化流程。
   function bootWhenReady() {
     if (runtime.ui) {
@@ -306,6 +330,7 @@
       Automation.resumeIfNeeded('boot');
       // 消息页开着就该一直在监听，不用每次手动点开始。
       InboxWatcher.autoStart('boot');
+      renderLastStopHint();
     };
 
     if (document.body) {
@@ -786,6 +811,27 @@
       localStorage.removeItem(APP.runKey);
     },
   };
+
+  // 记录一次停止/暂停的现场。自动化「跑着跑着停了」时，这是唯一能事后确认是谁停的线索：
+  // 用户按的、平台次数上限、列表扫完、状态被别的标签页踩掉，都会在这里留一条。
+  function logStopEvent(type, reason, options) {
+    const state = RunState.load() || {};
+    const event = {
+      type,
+      reason: reason || '',
+      manual: Boolean(options && options.manual),
+      at: nowIso(),
+      tabId: runtime.tabId,
+      phase: state.phase || '',
+      sentCount: Number(state.sentCount || 0),
+      processedCount: Array.isArray(state.processedKeys) ? state.processedKeys.length : 0,
+    };
+    try {
+      localStorage.setItem(APP.lastStopKey, JSON.stringify(event));
+    } catch (_) {}
+    logDebugEvent(`automation_${type}`, event, type === 'stop' ? 'warn' : 'info');
+    return event;
+  }
 
   // 统一写调试事件；默认关闭，开启后才写内存/localStorage/控制台。
   function logDebugEvent(type, data, level) {
@@ -4782,10 +4828,8 @@
 
         UI.setStatus(`补发完成：已发 ${sentCount} 个，跳过 ${skippedCount} 个`, sentCount ? 'ok' : 'warn');
         logDebugEvent('inbox_run_done', { sentCount, skippedCount, fromWatcher: Boolean(opts.fromWatcher) });
-        // 只在本页没在跑招聘页流程时收尾运行状态：RunState 是两个标签页共用的，
-        // 这里写 stop 会把招聘页那边正在跑的 active 抹成 false。
-        const state = RunState.load() || {};
-        if (!state.active) RunState.stop('消息页补发完成');
+        // 这里不写 RunState：RunState 是两个标签页共用的，补发流程本身从不把 active 置 true，
+        // 所以没有任何需要“收尾”的运行状态；反之写 stop 会把招聘页正在跑的那一轮一起掐死。
         this.finish();
         return { sentCount, skippedCount };
       } catch (error) {
@@ -5245,6 +5289,7 @@
       InboxWatcher.stop(reason || '已停止', { manual: Boolean(options && options.manual) });
       // 代次 +1：把当前还在跑的循环判为过期，避免它们回来继续。
       runtime.runEpoch = Number(runtime.runEpoch || 0) + 1;
+      logStopEvent('stop', reason, options);
       RunState.stop(reason || '已停止');
       // 顺手清掉工作标签页令牌和归属：否则停止后残留的令牌会让下一次恢复流程继续认领这一单。
       RunState.patch({ pendingTab: null, ownerTabId: '' });
@@ -5262,6 +5307,7 @@
       runtime.stopRequested = true;
       runtime.automationLoopActive = false;
       runtime.runEpoch = Number(runtime.runEpoch || 0) + 1;
+      logStopEvent('pause', reason);
       UI.unlockStatus();
       RunState.pause(reason || '已暂停');
       RunState.patch({ pendingTab: null, ownerTabId: '' });
@@ -5504,9 +5550,46 @@
         await JobRepository.waitForApiData(1800);
         JobRepository.syncCards();
 
+        // 状态被外部写掉时的自愈次数上限：一直被人踩就别硬撑，停下来并说清楚。
+        let stateRestoreCount = 0;
+
         while (!runtime.stopRequested && loopEpoch === runtime.runEpoch) {
           const state = RunState.load();
-          if (!state || !state.active) break;
+          if (!state || !state.active) {
+            // RunState 存在 localStorage 里，多个标签页共用。真正的停止一定会把 phase 改成
+            // stopped/paused；只有 active 变 false、phase 还是 list，说明是别的页面/残留写入把状态踩了。
+            // 以前这里直接 break —— 表现就是「运行着运行着停了」，面板也不说原因。
+            const intentional = !state
+              || runtime.stopRequested
+              || state.phase === 'stopped'
+              || state.phase === 'paused';
+
+            if (intentional) {
+              logDebugEvent('list_loop_state_stopped', {
+                phase: state && state.phase,
+                stopReason: state && state.stopReason,
+                pauseReason: state && state.pauseReason,
+              }, 'warn');
+              if (state && (state.stopReason || state.pauseReason)) {
+                UI.setStatus(`已停止：${state.stopReason || state.pauseReason}`, 'warn');
+              }
+              break;
+            }
+
+            stateRestoreCount += 1;
+            logDebugEvent('list_loop_state_restored', {
+              phase: state.phase,
+              attempt: stateRestoreCount,
+              tabId: runtime.tabId,
+            }, 'warn');
+            if (stateRestoreCount > 3) {
+              this.stop('运行状态被其它标签页反复重置，已停止');
+              break;
+            }
+            RunState.patch({ active: true });
+            UI.setStatus('运行状态被其它标签页重置，已自动恢复继续运行', 'warn');
+            continue;
+          }
 
           if (Number(config.maxCount) > 0 && Number(state.sentCount || 0) >= Number(config.maxCount)) {
             this.stop(`已达到最大沟通数：${config.maxCount}`);
@@ -5528,6 +5611,11 @@
           await sleep(waitMs);
         }
       } catch (error) {
+        // 平台限制（今日沟通次数上限等）是“暂停”而不是脚本出错，没必要弹 alert 吓人。
+        if (error && error.zhipinAutoPause) {
+          this.pause(error.message || '平台限制，已暂停');
+          return;
+        }
         this.fatal(error.message || String(error));
       } finally {
         runtime.automationLoopActive = false;
@@ -6851,6 +6939,7 @@
 
     // 统一停机入口：写停止状态、解锁 UI，并锁定错误提示。
     fatal(message) {
+      logStopEvent('fatal', message);
       if (runtime.statusLock) {
         runtime.stopRequested = true;
         runtime.automationLoopActive = false;

@@ -40,6 +40,9 @@ const reserved = new Set([
   'new', 'await', 'delete', 'void', 'in', 'of', 'yield',
   'String', 'Number', 'Boolean', 'Object', 'Array', 'JSON', 'Math', 'Promise', 'Date',
   'Set', 'Map', 'WeakMap', 'Error', 'RegExp', 'Symbol', 'BigInt', 'Intl', 'Number',
+  // 全局函数：缩进 4 的 setTimeout(...) 会被误当成对象方法定义
+  'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'requestAnimationFrame',
+  'cancelAnimationFrame', 'queueMicrotask', 'fetch', 'alert', 'confirm', 'prompt',
 ]);
 
 const issues = [];

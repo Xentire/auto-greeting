@@ -2,6 +2,21 @@
 
 版本号同时写入脚本头的 `@version` 和代码里的 `APP.version`，面板副标题会显示当前版本。
 
+## v0.4.4（修「运行着运行着就停了」）
+
+- 修主循环的静默退出：`runListLoop` 原本 `if (!state || !state.active) break;` 一句就走，
+  面板既不报原因也不提示，看起来就是「自己停了」。现在区分两种情况：
+  - `phase` 已经是 `stopped` / `paused`，或本页按过停止 → 真停，状态栏补上停止原因；
+  - 只有 `active` 变 `false`、`phase` 还是 `list` → 判定为别的标签页/残留写入把状态踩了，
+    自动恢复 `active` 继续跑（最多 3 次，之后明确停下并说明）。
+- 消息页补发**不再写 RunState**：`RunState` 是两个标签页共用的，补发流程从来不把 `active` 置 true，
+  写 `stop` 只会把招聘页那一轮掐死。这一条是「跑着跑着停了」的另一个来源。
+- 平台限制（今日沟通次数上限等）在列表循环里改为 `pause()`，不再走 `fatal()` 弹 alert。
+- 新增停止现场记录（`localStorage` 的 `lastStopKey`）：类型、原因、时间、标签页、阶段、已发送数。
+  面板空闲时会显示「上次停止 HH:MM:SS：原因」，方便事后复盘是谁停的。
+- 调试日志新增 `automation_stop` / `automation_pause` / `automation_fatal` / `list_loop_state_restored` /
+  `list_loop_state_stopped` 五个事件。
+
 ## v0.4.3（消息页自动监听）
 
 - 新增「消息页自动监听」（`inboxWatchMode`，默认开启）：只要停在消息页，招聘页每沟通成功一个，
