@@ -2,6 +2,20 @@
 
 版本号同时写入脚本头的 `@version` 和代码里的 `APP.version`，面板副标题会显示当前版本。
 
+## v0.3.11
+
+- 修复「停止要按好几遍、停了又自己跑」：
+  - `RunState.save()` 加停止闸门：本页按过停止后，任何异步收尾的 patch 都不能再把 `active` 写回 `true`。
+    原来停止时正好有流程在写游标/重试/刷新，会把 `active` 写回 `true`，`pageshow` 或路由一变就重新启动。
+  - `resumeIfNeeded` 不再重置 `stopRequested`（这一行等于自己解除了停止）。
+  - `runListLoop` / `continueFromChat` / `completeReturnToList` 在停止后直接返回，且不再点亮「运行中」UI，
+    面板不会又跳回运行态让用户以为没停。
+  - 新增运行代次 `runEpoch`：启动/停止都 +1，老循环从长 await 回来发现代次不符就退出，
+    不会在重新启动后和新循环并行跑两个。
+  - `communicateWithCard` 在补详情前、点击沟通前各加一次停止检查，停止后不会再点出一个新会话。
+  - 停止/暂停时清空 `pendingTab` 与 `ownerTabId`，避免残留令牌让下一轮恢复流程继续认领同一单。
+  - 工作标签页兜底导航回列表前先看状态，已停止就不再拉循环。
+
 ## v0.3.10
 
 - 修复「还是会跳转」：v0.3.8 用 `sessionStorage` 记录标签页身份，但浏览器在新标签页打开时会

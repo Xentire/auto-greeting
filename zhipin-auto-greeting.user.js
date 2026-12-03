@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.3.10
+// @version      0.3.11
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.3.10',
+    version: '0.3.11',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -231,6 +231,9 @@
     automationLoopActive: false,
     resumeInProgress: false,
     stopRequested: false,
+    // 运行代次：每次启动/停止都 +1。老循环即使还卡在某个 await 里，回来也会发现代次变了而退出，
+    // 不会因为新一轮 start 把 stopRequested 清成 false 就“复活”成两个循环同时跑。
+    runEpoch: 0,
     statusLock: null,
     companyFilterEdited: false,
     configFormTouched: false,
@@ -709,7 +712,14 @@
     // 持久化完整/局部运行状态，并自动合并最近更新时间。
     save(nextState) {
       const previous = this.load() || {};
-      const merged = Object.assign({}, previous, nextState, { updatedAt: Date.now() });
+      let patch = nextState;
+      // 本页已经收到“停止”指令：之后任何 patch 都不允许再把 active 打开。
+      // 否则停止时正好有异步流程收尾（写游标、重试点沟通、列表刷新），会把 active 写回 true，
+      // SPA 路由一变就触发 resumeIfNeeded 重新把自动化拉起来，表现就是“停了又自己跑”。
+      if (runtime.stopRequested && patch && patch.active === true) {
+        patch = Object.assign({}, patch, { active: false });
+      }
+      const merged = Object.assign({}, previous, patch, { updatedAt: Date.now() });
       localStorage.setItem(APP.runKey, JSON.stringify(merged));
       return merged;
     },
@@ -4660,6 +4670,10 @@
     async start() {
       if (runtime.automationLoopActive) return;
 
+      // 用户主动启动：先解除停止标记，否则下面写 active:true 会被停止闸门压回 false。
+      runtime.stopRequested = false;
+      // 代次 +1：上一轮还卡在 await 里的循环回来时会发现代次不符，直接退出。
+      runtime.runEpoch = Number(runtime.runEpoch || 0) + 1;
       UI.unlockStatus();
       UI.saveFormToConfig();
       const validation = validateConfig();
@@ -4747,7 +4761,11 @@
     stop(reason, options) {
       runtime.stopRequested = true;
       runtime.automationLoopActive = false;
+      // 代次 +1：把当前还在跑的循环判为过期，避免它们回来继续。
+      runtime.runEpoch = Number(runtime.runEpoch || 0) + 1;
       RunState.stop(reason || '已停止');
+      // 顺手清掉工作标签页令牌和归属：否则停止后残留的令牌会让下一次恢复流程继续认领这一单。
+      RunState.patch({ pendingTab: null, ownerTabId: '' });
       UI.setRunning(false);
       if (options && options.manual) {
         UI.lockStatus('已停止', 'warn');
@@ -4761,8 +4779,10 @@
     pause(reason) {
       runtime.stopRequested = true;
       runtime.automationLoopActive = false;
+      runtime.runEpoch = Number(runtime.runEpoch || 0) + 1;
       UI.unlockStatus();
       RunState.pause(reason || '已暂停');
+      RunState.patch({ pendingTab: null, ownerTabId: '' });
       UI.setRunning(false);
       UI.setStatus(reason || '已暂停', 'warn');
     },
@@ -4865,9 +4885,17 @@
         // 那就别停在这里，导航回岗位列表继续跑。
         const isOtherTab = Boolean(tab.starterTabId) && tab.starterTabId !== runtime.tabId;
         if (!isOtherTab) {
+          // 但用户可能已经按了停止：此时绝不能回列表重新拉起循环，否则等于“停了又跑”。
+          const latest = RunState.load() || {};
+          if (!latest.active || latest.phase === 'stopped' || latest.phase === 'paused') {
+            runtime.workerMode = false;
+            UI.setRunning(false);
+            UI.setStatus(latest.stopReason || latest.pauseReason || '已停止', 'warn');
+            return;
+          }
           runtime.workerMode = false;
           UI.setStatus('发送完成，正在返回岗位列表...', 'ok');
-          await this.completeReturnToList(RunState.load(), 'worker-tab-not-closable');
+          await this.completeReturnToList(latest, 'worker-tab-not-closable');
           return;
         }
         // 确认是另一个标签页但浏览器拒绝关闭：提示用户手动关。
@@ -4880,6 +4908,8 @@
     async resumeIfNeeded(reason) {
       let state = RunState.load();
       if (!state || !state.active || runtime.automationLoopActive || runtime.resumeInProgress) return;
+      // 本页用户已经按过“停止”：任何 pageshow / 路由变化都不再触发恢复。
+      if (runtime.stopRequested) return;
       runtime.resumeInProgress = true;
 
       try {
@@ -4923,7 +4953,8 @@
           return;
         }
 
-        runtime.stopRequested = false;
+        // 这里不再重置 stopRequested：用户按过“停止”就必须保持停止，
+        // 之前的写法会在 resumeIfNeeded 里把标记清掉，等于自己解除了停止。
         UI.setRunning(true);
 
         // 工作标签页：由列表页新开出来的聊天标签页，认领后只负责发送，发完自关。
@@ -4964,6 +4995,12 @@
     // 列表页主循环：按稳定岗位标识处理卡片，直到停止、达到上限或列表结束。
     async runListLoop(reason) {
       if (runtime.automationLoopActive) return;
+      // 已经按过“停止”：连 UI 运行态都不要点亮，否则面板又会显示“运行中”，
+      // 用户以为没停住，只能反复再按一遍。
+      if (runtime.stopRequested) return;
+
+      // 记住本轮代次：停止或重新启动时代次会变，这个循环就自动作废。
+      const loopEpoch = runtime.runEpoch;
 
       runtime.automationLoopActive = true;
       UI.setRunning(true);
@@ -4977,7 +5014,7 @@
         await JobRepository.waitForApiData(1800);
         JobRepository.syncCards();
 
-        while (!runtime.stopRequested) {
+        while (!runtime.stopRequested && loopEpoch === runtime.runEpoch) {
           const state = RunState.load();
           if (!state || !state.active) break;
 
@@ -5172,6 +5209,9 @@
 
     // 单个岗位的沟通流程：选中卡片、补详情、保存 clicked、点击沟通按钮。
     async communicateWithCard(card, job, cursorIndex, initialDomInfo) {
+      // 停止是在异步流程中间按下的：这里先拦一道，别让“补详情”结束时又去点沟通。
+      if (runtime.stopRequested) return 'processed';
+
       const cardDomInfo = initialDomInfo || extractCardInfo(card);
       const scanKey = getJobScanKey(job, cardDomInfo);
       UI.setStatus(`选择岗位：${job.jobName || '未知岗位'} / ${job.company || '未知公司'}`, 'info');
@@ -5300,6 +5340,9 @@
         return 'processed';
       }
 
+      // 真正点击沟通前的最后一道闸：补详情可能花好几秒，期间用户可能已经按了停止。
+      if (runtime.stopRequested) return 'processed';
+
       // 点击沟通前保存岗位和列表现场；本轮固定的 listUrl 不得被详情或聊天路由覆盖。
       const currentListState = RunState.load() || {};
       const listPosition = captureJobListPosition(job);
@@ -5355,6 +5398,9 @@
           return this.awaitWorkerTabResult(workerToken, job, cardDomInfo, cursorIndex, scanKey);
         }
 
+        // 等待期间被用户按了停止：不再回落点击，直接结束这一轮。
+        if (runtime.stopRequested) return 'processed';
+
         // BOSS 没开新标签页（本页直接跳到聊天页），或者新标签页没被接管：回落到同标签页老流程。
         // 令牌改成 fallback 而不是清空：万一是新标签页启动慢了半拍，它看到 fallback 就不会再抢这单，
         // 本页（starterTabId 相同）看到 fallback 则继续按普通聊天页流程走。
@@ -5387,6 +5433,8 @@
       const deadline = Date.now() + (timeoutMs || 12000);
 
       while (Date.now() < deadline) {
+        // 用户按了停止：立刻收手，别在这里白等 12 秒。
+        if (runtime.stopRequested) return false;
         // 已经在本标签页跳到聊天页了：说明 BOSS 没走新标签页，直接回落老流程。
         if (isChatPage()) return false;
         // 冒出平台弹窗（例如平台自己发了招呼语）：交回老流程处理，继续等只会白等。
@@ -5404,10 +5452,11 @@
     // 列表页等待工作标签页发送结果。列表页全程不跳转，筛选条件/求职期望/滚动位置都保留。
     async awaitWorkerTabResult(token, job, cardDomInfo, cursorIndex, scanKey) {
       const startedAt = Date.now();
+      const waitEpoch = runtime.runEpoch;
       const timeoutMs = Math.max(45000, getChatWaitTimeout() * 2000);
       UI.setStatus(`新标签页发送中：${job.jobName || '未知岗位'}（列表页保持不动）`, 'info');
 
-      while (!runtime.stopRequested) {
+      while (!runtime.stopRequested && waitEpoch === runtime.runEpoch) {
         const state = RunState.load() || {};
         const tab = state.pendingTab || {};
         if (tab.token !== token) break;
@@ -5566,6 +5615,8 @@
     // 聊天页续跑：从 RunState 恢复 pendingJob，发送问候语，写 sent 记录，再进入 returning。
     async continueFromChat(reason) {
       if (runtime.automationLoopActive) return;
+      // 用户已经停止：不要因为路由跳转又在聊天页点亮运行态并继续发送。
+      if (runtime.stopRequested) return;
       runtime.automationLoopActive = true;
       UI.setRunning(true);
 
@@ -5999,7 +6050,15 @@
 
     // 发送完成后先尝试历史返回；只有筛选上下文完全一致才算成功，否则恢复固定的原列表 URL。
     async completeReturnToList(state, reason) {
-      const currentState = state || RunState.load() || {};
+      // 用户已经停止/暂停：不再导航回列表，也不再拉起列表循环，避免“停了又跑”。
+      if (runtime.stopRequested) return;
+      const preState = state || RunState.load() || {};
+      if (!preState.active || preState.phase === 'stopped' || preState.phase === 'paused') {
+        UI.setRunning(false);
+        return;
+      }
+
+      const currentState = preState;
       const attempts = Number(currentState.returnAttempts || 0);
       const returnStartedAt = Number(currentState.returnStartedAt || Date.now());
       logDebugEvent('complete_return_start', {
