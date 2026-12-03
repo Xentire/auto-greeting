@@ -2,6 +2,32 @@
 
 版本号同时写入脚本头的 `@version` 和代码里的 `APP.version`，面板副标题会显示当前版本。
 
+## v0.4.8（修「之前发过图片的岗位，这次监听又发了一遍」）
+
+根因是**「发过没有」这件事记错了地方**：发送台账 `resumeImageSentKeys` 存在 `RunState` 里，
+而 `RunState` 是「这一轮运行」的状态——招聘页每点一次「开始」都会整体重写它，
+原来那行 `resumeImageSentKeys: []` 等于每轮都把「哪些岗位发过图」清空。
+于是消息页监听重新捞到还挂着的队列记录时，判重必然失败，再发一张。
+
+- **发送台账独立存储**：新增 `APP.resumeSentKey`（`ResumeImageSentStore`，jobKey → 发送时间），
+  不再随「开始」重置；旧版的 `RunState.resumeImageSentKeys` 仍作为兼容源读取，升级不丢历史。
+  上限 1000 条，超量按发送时间淘汰最旧的。
+- **台账可自愈**：`InboxService.seedLedger()` 在补发前把 IndexedDB 里 `status: 'sent'` 的记录回填进台账。
+  换浏览器配置、清站点数据导致台账为空时，也不会把旧岗位重发一遍。
+- **队列键统一**：`getInboxRecordJobKey()` 与 `getResumeImageJobKey()` 现在都按
+  `jobKey → id → 岗位名|公司` 取键。之前检查用 `jobKey || 岗位名|公司`、发送用 `jobKey || id`，
+  记录缺 `jobKey` 时两边永远对不上，怎么判都判不出「已发过」。
+- **命中重复要收尾**：`processRecord` 收到 `skipped:'duplicate'` 时补一次 `markDone`。
+  以前这条分支直接跳过、队列记录一直是 `greeted_pending_resume`，下一轮还会被捞出来，
+  台账一旦丢失就会真的重发。
+- **批次防重入**：`tick` 里 `Database.open()` / `loadQueue()` 的 await 窗口内
+  `automationLoopActive` 还没置起来，storage 通知和定时轮询可能同时进两个批次；
+  新增同步置位的 `runtime.inboxRunActive` 锁，同一批记录不会被两条流程各处理一次。
+- `Database.saveJobRecord` 修一处覆盖 bug：`jobKey: job.jobKey` 在精简对象上会把库里已有的
+  `jobKey` 覆盖成 `undefined`，之后按 jobKey 做的去重全部失效。改为回退到已有值。
+- 新增诊断日志：`inbox_conversation_has_image`（进会话时已有几张图）、
+  `inbox_skip_duplicate_claim`、`resume_image_claim`（含台账条数）、`resume_ledger_seeded`。
+
 ## v0.4.7（修「当前岗位详情与沟通按钮 等待超时」直接停掉整轮）
 
 - 主因一：沟通按钮选择器写死成 `a.op-btn.op-btn-chat`，要求元素同时带 `op-btn` 和 `op-btn-chat` 两个类。

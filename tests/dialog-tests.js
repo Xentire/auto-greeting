@@ -426,6 +426,45 @@
     `);
     const detailButton = api.findChatButton({ encryptJobId: 'unknown-id', jobName: 'Java后端开发' });
     assert('列表同名按钮不会抢占详情按钮', detailButton && detailButton.text === '继续沟通' && detailButton.inJobList === false, JSON.stringify(detailButton));
+
+    // 21. 图片发送台账：跨「重新开始一轮」仍然记得发过。
+    // 旧实现把已发送 key 存在 RunState 里，而 RunState 每次点「开始」都会整体重写，等于清空记忆，
+    // 于是消息页监听会把之前发过的岗位再发一遍——这就是重复发图的根源。
+    const dupKey = 'job_test_duplicate_guard';
+    api.resumeImageReset(dupKey);
+    const firstClaim = api.resumeImageClaim(dupKey);
+    assert('首次发图能抢到发送权', firstClaim && firstClaim.ok === true, JSON.stringify(firstClaim));
+    const secondClaim = api.resumeImageClaim(dupKey);
+    assert(
+      '台账命中时拒绝重复发送',
+      secondClaim && secondClaim.ok === false && secondClaim.reason === 'duplicate',
+      JSON.stringify(secondClaim),
+    );
+
+    // 模拟招聘页点「开始」：RunState 被整体重写成一份全新状态（里面没有已发送记录）。
+    try {
+      localStorage.setItem('__zhipin_auto_greeting_run_state__', JSON.stringify({ active: true, resumeImageSentKeys: [] }));
+    } catch (_) {}
+    const afterRestartClaim = api.resumeImageClaim(dupKey);
+    assert(
+      '重新开始一轮后仍记得该岗位已发过',
+      afterRestartClaim && afterRestartClaim.ok === false && afterRestartClaim.reason === 'duplicate',
+      JSON.stringify(afterRestartClaim),
+    );
+    assert('台账查询接口能查到已发送', api.resumeImageSent(dupKey) === true, String(api.resumeImageSent(dupKey)));
+    api.resumeImageReset(dupKey);
+
+    // 22. 队列记录的键必须和发送时算的键一致：记录缺 jobKey 时统一回退到记录 id，
+    // 否则“检查用岗位名|公司、发送用 id”会永远判不出已发过。
+    const recordWithoutJobKey = { id: 'job_abc123', jobName: 'Java后端开发', company: '某某科技' };
+    const recordKey = api.inboxRecordJobKey(recordWithoutJobKey);
+    const builtJob = api.inboxBuildJob(recordWithoutJobKey);
+    assert(
+      '记录缺 jobKey 时两边算出同一个键',
+      recordKey === api.resumeImageJobKey(builtJob),
+      `${recordKey} vs ${api.resumeImageJobKey(builtJob)}`,
+    );
+    assert('缺 jobKey 时回退到记录 id', recordKey === 'job_abc123', recordKey);
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }

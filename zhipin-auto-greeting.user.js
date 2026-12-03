@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.4.7
+// @version      0.4.8
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.4.7',
+    version: '0.4.8',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -56,6 +56,9 @@
     // 跨标签页通知：招聘页沟通成功后写一下这个 key，同源的其它标签页会收到 storage 事件。
     // 消息页的监听器靠它立刻醒来补发，不必干等轮询。
     inboxPingKey: '__zhipin_auto_greeting_inbox_ping__',
+    // 简历图片发送台账：独立于 RunState。RunState 每轮「开始」都会被重写，
+    // 台账不能跟着清，否则新起一轮就会把「这个岗位已经发过图」忘掉。
+    resumeSentKey: '__zhipin_auto_greeting_resume_sent__',
     // 最近一次停止/暂停的现场（原因、时间、标签页、阶段）。排查「跑着跑着停了」全靠它。
     lastStopKey: '__zhipin_auto_greeting_last_stop__',
     debugEnabledKey: '__zhipin_auto_greeting_debug_enabled__',
@@ -253,6 +256,10 @@
     // 消息页自动监听状态：manualStop 用来记住“用户按过停止”，刷新页面也不再自动接管。
     inboxWatchActive: false,
     inboxWatchManualStop: false,
+    // 消息页补发批次重入锁：storage 通知和定时轮询可能同时进来，只允许一批在跑。
+    inboxRunActive: false,
+    // 图片发送台账是否已经从 IndexedDB 回填过（每次页面加载一次即可）。
+    resumeLedgerSeeded: false,
     // 本次 processNextCard 是否真的点过「沟通」：决定后面走面板间隔还是短抖动。
     pendingJobDelay: false,
     statusLock: null,
@@ -2676,7 +2683,9 @@
         businessInfo: {},
       }, existing || {}, compactObject(flattenJob(job)), patch || {}, {
         id,
-        jobKey: job.jobKey,
+        // 不能直接写 job.jobKey：消息页补发时传的是精简岗位对象，jobKey 缺失会把库里已有的
+        // jobKey 覆盖成 undefined，之后按 jobKey 做的图片去重就全部失效，同一个岗位会被再发一遍。
+        jobKey: job.jobKey || (existing && existing.jobKey) || '',
         rawJob: job.rawJob || (existing && existing.rawJob) || null,
         rawDetail: job.rawDetail || (existing && existing.rawDetail) || null,
         rawHtmlDetail: job.rawHtmlDetail || (existing && existing.rawHtmlDetail) || null,
@@ -4788,6 +4797,11 @@
     async run(options) {
       const opts = options || {};
       const epoch = runtime.runEpoch;
+      // 批次重入锁：tick 里 Database.open()/loadQueue() 都是 await，automationLoopActive
+      // 在这段窗口内还没置起来，storage 通知和定时轮询可能同时进两个批次，
+      // 同一批记录就会被两条流程各处理一次（并发抢锁前判重都可能读到“还没发过”）。
+      if (runtime.inboxRunActive) return { skipped: true };
+      runtime.inboxRunActive = true;
       runtime.automationLoopActive = true;
       UI.setRunning(true);
       UI.setStatus('消息页补发：正在读取待补发岗位...', 'info');
@@ -4802,6 +4816,7 @@
 
         await Database.open();
         await Database.ensureStorageAvailable();
+        await this.seedLedger();
 
         const queue = Array.isArray(opts.records) ? opts.records : await this.loadQueue();
         if (!queue.length) {
@@ -4861,12 +4876,40 @@
         UI.setStatus(error && error.message || '消息页补发失败', 'warn');
         this.finish();
         return { error: error && error.message || String(error) };
+      } finally {
+        // 无论成功、失败还是中途 return，锁都要放开，否则监听会永久停摆。
+        runtime.inboxRunActive = false;
       }
     },
 
     finish() {
       runtime.automationLoopActive = false;
       UI.setRunning(false);
+    },
+
+    // 台账冷启动：把库里“已发送”的记录回填进图片台账。
+    // 触发场景很现实：换浏览器配置、清了站点数据、第一次装 v0.4.8 时台账都是空的，
+    // 但 IndexedDB 里的投递记录还在。用它把“这些岗位发过图”补回来，避免旧队列被重发一遍。
+    async seedLedger() {
+      if (runtime.resumeLedgerSeeded) return;
+      runtime.resumeLedgerSeeded = true;
+      try {
+        const records = await Database.getAll('jobRecords');
+        let added = 0;
+        (Array.isArray(records) ? records : []).forEach((record) => {
+          if (!record || record.status !== 'sent') return;
+          const key = getInboxRecordJobKey(record);
+          if (!key || key === 'unknown' || ResumeImageSentStore.has(key)) return;
+          ResumeImageSentStore.add(key, Date.parse(record.sentAt || record.updatedAt || '') || 0);
+          added += 1;
+        });
+        if (added) logDebugEvent('resume_ledger_seeded', { added });
+      } catch (error) {
+        // 回填失败不影响补发：只是少一层保险。
+        logDebugEvent('resume_ledger_seed_failed', {
+          message: error && error.message || String(error),
+        }, 'warn');
+      }
     },
 
     // 队列：最近窗口内“已沟通、待补发”的记录，按沟通时间升序（先补最早的）。
@@ -5017,10 +5060,11 @@
     },
 
     // 把记录还原成最小可用岗位对象：图片去重键只用 jobKey，追加语句插值只用 jobName/company。
+    // jobKey 必须和 processRecord 的判定键一致，缺 jobKey 时用记录 id 兜底，不能让两边各算一套。
     buildJob(record) {
       return {
         id: record.id,
-        jobKey: record.jobKey,
+        jobKey: getInboxRecordJobKey(record),
         jobName: record.jobName,
         company: record.company,
         bossName: record.bossName,
@@ -5031,10 +5075,10 @@
 
     async processRecord(record, options) {
       const opts = options || {};
-      const jobKey = normalizeText(record.jobKey) || normalizeText(`${record.jobName}|${record.company}`);
+      const jobKey = getInboxRecordJobKey(record);
 
-      // 本地已经有发送记录：直接跳过，保证重复启动不会二次发图。
-      if (isResumeImageJobSent(RunState.load() || {}, jobKey)) {
+      // 台账里已有发送记录：直接跳过，保证跨轮次/重复启动不会二次发图。
+      if (isResumeImageJobSent(jobKey)) {
         logDebugEvent('inbox_skip_sent', { jobKey, job: summarizeJobForDebug(record) });
         // 已经发过就顺手把队列状态收干净，下次启动不用再判断一遍。
         await this.markDone(record, '此前已发送，跳过');
@@ -5070,6 +5114,17 @@
       await this.openConversation(target);
       if (runtime.stopRequested) return 'skipped';
 
+      // 诊断：进会话时如果已经有图，把数量记下来。之后再出现重复发图，
+      // 一眼能分清是“这次真发了两张”还是“上次已经发过、台账没记住”。
+      const existingImages = getConversationImageList().length;
+      if (existingImages > 0) {
+        logDebugEvent('inbox_conversation_has_image', {
+          jobKey,
+          existingImages,
+          job: summarizeJobForDebug(record),
+        }, 'warn');
+      }
+
       const job = this.buildJob(record);
 
       // 勾了「发送我设置的招呼语」时，平台那条自动招呼之后补一条自己的常用语，位置在图片之前。
@@ -5079,6 +5134,15 @@
       if (result && result.sent) {
         await this.markDone(record, result.followUpSent ? '图片和追加语句已发' : '图片已发');
         return 'sent';
+      }
+
+      // 抢占时被判成“已发过”：说明台账里有这个岗位，但队列记录还留着（上次发完没收尾，
+      // 或者记录后来又被重写过）。这里必须把状态改成 sent，否则每条轮询都会再捞出来，
+      // 一旦台账因为换轮次/清缓存丢了，就会真的重发一张图。
+      if (result && result.skipped === 'duplicate') {
+        logDebugEvent('inbox_skip_duplicate_claim', { jobKey, job: summarizeJobForDebug(record) });
+        await this.markDone(record, '台账已记录发送，收尾跳过');
+        return 'skipped';
       }
 
       // 发送报错：会话里已经有图就当发过了（绝不重复发），否则撤销占位，下次启动还能重试。
@@ -5337,7 +5401,9 @@
         // 跨页面防重复标记：平台招呼语标记和简历图片发送锁，避免重复打招呼/重复发图。
         platformGreetingSent: false,
         imageOnly: false,
-        resumeImageSentKeys: [],
+        // 注意：这里绝不能重置 resumeImageSentKeys。以前在这里写 []，每点一次「开始」
+        // 就把「哪些岗位已经发过图」全忘了，消息页监听于是会把旧岗位再发一遍。
+        // 发送台账现在单独存在 APP.resumeSentKey（ResumeImageSentStore），跨轮次保留。
         resumeImageSendingKey: '',
         resumeImageSendingAt: 0,
         // 上一轮的工作标签页令牌必须清掉，否则新的一轮会以为任务已被别处认领而卡住。
@@ -8840,6 +8906,69 @@
     return `${(size / 1024 / 1024).toFixed(1)}MB`;
   }
 
+  // 简历图片发送台账：jobKey -> 发送时间戳。
+  // 为什么不放 RunState：RunState 是「这一轮运行」的状态，招聘页每次点「开始」都会整体重写，
+  // 里面那份 resumeImageSentKeys 会被清空，于是新起一轮就忘了哪些岗位已经发过图 —— 重复发图的根源。
+  // 台账单独存，跨轮次、跨标签页、跨脚本升级都保留；旧版本的 RunState.resumeImageSentKeys 仍作为兼容源读取。
+  const RESUME_SENT_LIMIT = 1000;
+  const ResumeImageSentStore = {
+    load() {
+      try {
+        const raw = localStorage.getItem(APP.resumeSentKey);
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        return parsed;
+      } catch (_) {
+        return {};
+      }
+    },
+
+    save(map) {
+      try {
+        localStorage.setItem(APP.resumeSentKey, JSON.stringify(map));
+      } catch (_) {}
+    },
+
+    has(jobKey) {
+      const key = normalizeText(jobKey);
+      if (!key) return false;
+      if (this.load()[key]) return true;
+      // 兼容 v0.4.7 及更早：那时只写 RunState.resumeImageSentKeys。
+      const runState = RunState.load() || {};
+      const legacy = Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [];
+      return legacy.includes(key);
+    },
+
+    // sentAt 可选：回填历史记录时用原始发送时间，按时间淘汰时不会把新记录挤掉。
+    add(jobKey, sentAt) {
+      const key = normalizeText(jobKey);
+      if (!key) return;
+      const map = this.load();
+      const at = Number(sentAt);
+      map[key] = at > 0 ? at : Date.now();
+      const keys = Object.keys(map);
+      // 超量后按时间淘汰最旧的，避免 localStorage 无限膨胀。
+      if (keys.length > RESUME_SENT_LIMIT) {
+        keys.sort((a, b) => Number(map[a] || 0) - Number(map[b] || 0))
+          .slice(0, keys.length - RESUME_SENT_LIMIT)
+          .forEach((item) => { delete map[item]; });
+      }
+      this.save(map);
+    },
+
+    remove(jobKey) {
+      const key = normalizeText(jobKey);
+      const map = this.load();
+      if (!map[key]) return;
+      delete map[key];
+      this.save(map);
+    },
+
+    size() {
+      return Object.keys(this.load()).length;
+    },
+  };
+
   // 简历图片去重键：优先用稳定岗位标识；只有完全拿不到 ID 时才退回“岗位名+公司”。
   // 列表页流程和聊天页恢复流程拿到的岗位对象字段不完全一致，必须保证同一个岗位算出同一个 key。
   function getResumeImageJobKey(job) {
@@ -8851,24 +8980,36 @@
     return normalizeText([job && job.jobName, job && job.company].filter(Boolean).join('|')) || 'unknown';
   }
 
-  // 该岗位是否已经发过简历图片（跨标签页共享：不同文档读写同一份 localStorage 状态）。
-  function isResumeImageJobSent(runState, jobKey) {
-    const sentKeys = runState && Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [];
-    return sentKeys.includes(jobKey);
+  // 队列记录的图片去重键：必须和 getResumeImageJobKey 用同一套顺序（jobKey -> id -> 名称组合），
+  // 否则“写入时用 record.id、检查时用 岗位名|公司”会永远判不出已发过。
+  function getInboxRecordJobKey(record) {
+    return getResumeImageJobKey({
+      jobKey: record && record.jobKey,
+      id: record && record.id,
+      jobName: record && record.jobName,
+      company: record && record.company,
+    });
+  }
+
+  // 该岗位是否已经发过简历图片（台账 + 旧版 RunState 兼容读取）。
+  function isResumeImageJobSent(jobKey) {
+    return ResumeImageSentStore.has(jobKey);
   }
 
   // 抢占某个岗位的图片发送权：抢到才允许上传，抢不到说明别处已经发过或在发。
-  // 先把“已发送”写进存储再上传——图片是一次性动作，页面中途跳转/刷新也不能再发第二遍。
+  // 先落台账再上传——图片是一次性动作，页面中途跳转/刷新也不能再发第二遍。
   function claimResumeImageJob(jobKey) {
-    const runState = RunState.load() || {};
-    if (isResumeImageJobSent(runState, jobKey)) return { ok: false, reason: 'duplicate' };
+    if (ResumeImageSentStore.has(jobKey)) return { ok: false, reason: 'duplicate' };
 
+    const runState = RunState.load() || {};
     const sendingAt = Number(runState.resumeImageSendingAt || 0);
     const sameJobSending = runState.resumeImageSendingKey === jobKey;
     // 锁超过 2 分钟视为上次页面异常退出留下的残留，允许重新抢占。
     if (sameJobSending && Date.now() - sendingAt < 120000) return { ok: false, reason: 'sending' };
 
+    ResumeImageSentStore.add(jobKey);
     const sentKeys = (Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [])
+      .filter((key) => key !== jobKey)
       .concat(jobKey)
       .slice(-50);
     RunState.patch({
@@ -8876,12 +9017,17 @@
       resumeImageSendingAt: Date.now(),
       resumeImageSentKeys: sentKeys,
     });
+    logDebugEvent('resume_image_claim', {
+      jobKey,
+      ledgerSize: ResumeImageSentStore.size(),
+    });
     return { ok: true };
   }
 
   // 撤销某个岗位的图片发送占位：只在“确认没发出去”时调用，否则会造成重复发图。
   // 场景：消息页补发时聊天框还没准备好、file input 找不到，报错后必须放回去，下次启动才能重试。
   function releaseResumeImageJobClaim(jobKey) {
+    ResumeImageSentStore.remove(jobKey);
     const runState = RunState.load() || {};
     const sentKeys = (Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [])
       .filter((key) => key !== jobKey);
@@ -12515,6 +12661,26 @@
           href: found.getAttribute('href') || '',
           inJobList: isChatButtonInJobList(found),
         };
+      },
+      // 图片发送台账用例：验证跨轮次幂等，以及“队列记录键”与“发送键”算的是同一个值。
+      resumeImageClaim(jobKey) {
+        return claimResumeImageJob(jobKey);
+      },
+      resumeImageSent(jobKey) {
+        return isResumeImageJobSent(jobKey);
+      },
+      resumeImageReset(jobKey) {
+        releaseResumeImageJobClaim(jobKey);
+      },
+      inboxRecordJobKey(record) {
+        return getInboxRecordJobKey(record || {});
+      },
+      resumeImageJobKey(job) {
+        return getResumeImageJobKey(job || {});
+      },
+      inboxBuildJob(record) {
+        const job = InboxService.buildJob(record || {});
+        return { id: job.id, jobKey: job.jobKey, jobName: job.jobName, company: job.company };
       },
       resetDialogThrottle() {
         runtime.lastBossDialogDismissAt = 0;
