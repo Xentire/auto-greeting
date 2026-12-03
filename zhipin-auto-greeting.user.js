@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.4.2
+// @version      0.4.3
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,13 +46,16 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.4.2',
+    version: '0.4.3',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
     // Tampermonkey 的 GM 存储 key：和 configKey 存同一份配置，用于跨版本记忆。
     gmConfigKey: 'zhipin_config_v1',
     runKey: '__zhipin_auto_greeting_run_state__',
+    // 跨标签页通知：招聘页沟通成功后写一下这个 key，同源的其它标签页会收到 storage 事件。
+    // 消息页的监听器靠它立刻醒来补发，不必干等轮询。
+    inboxPingKey: '__zhipin_auto_greeting_inbox_ping__',
     debugEnabledKey: '__zhipin_auto_greeting_debug_enabled__',
     debugEventsKey: '__zhipin_auto_greeting_debug_events__',
     maxDebugEvents: 300,
@@ -147,6 +150,12 @@
     listOnlyMode: true,
     // 消息页补发的时间窗口（分钟）：只处理这个时间段内沟通过的岗位。
     inboxWindowMinutes: 120,
+    // 消息页自动监听：开着消息页就会一直盯着队列，招聘页一沟通完这边自动补图片和追加语句。
+    inboxWatchMode: true,
+    // 轮询间隔（秒）：storage 通知会立即触发，这个只是兜底（通知丢了 / 页面刚刷新）。
+    inboxWatchIntervalSeconds: 20,
+    // 沟通后至少等这么多秒再补发：BOSS 的消息列表要过一会儿才出现新会话，立刻去找一定失败。
+    inboxMinWaitSeconds: 25,
     // 当前列表扫完后是否整页刷新续跑；刷新次数上限 0 表示不限制。
     autoRefreshOnExhausted: true,
     maxListRefresh: 5,
@@ -239,6 +248,9 @@
     // 运行代次：每次启动/停止都 +1。老循环即使还卡在某个 await 里，回来也会发现代次变了而退出，
     // 不会因为新一轮 start 把 stopRequested 清成 false 就“复活”成两个循环同时跑。
     runEpoch: 0,
+    // 消息页自动监听状态：manualStop 用来记住“用户按过停止”，刷新页面也不再自动接管。
+    inboxWatchActive: false,
+    inboxWatchManualStop: false,
     statusLock: null,
     companyFilterEdited: false,
     configFormTouched: false,
@@ -280,6 +292,8 @@
   function bootWhenReady() {
     if (runtime.ui) {
       setUiDisplayEnabled(isAllowedDisplayPage());
+      // SPA 路由从岗位列表切到消息页时面板已经挂好了，这里补一次自动接管。
+      InboxWatcher.autoStart('route');
       return;
     }
     if (!isAllowedDisplayPage()) return;
@@ -290,6 +304,8 @@
       UI.mount();
       setUiDisplayEnabled(true);
       Automation.resumeIfNeeded('boot');
+      // 消息页开着就该一直在监听，不用每次手动点开始。
+      InboxWatcher.autoStart('boot');
     };
 
     if (document.body) {
@@ -395,6 +411,11 @@
     next.listOnlyMode = next.listOnlyMode !== false;
     // 消息页补发窗口：至少 1 分钟，默认 120。
     next.inboxWindowMinutes = Math.max(1, Number(next.inboxWindowMinutes) || DEFAULT_CONFIG.inboxWindowMinutes);
+    // 自动监听默认开启：缺字段按 true 处理，只有显式 false 才关闭。
+    next.inboxWatchMode = next.inboxWatchMode !== false;
+    // 轮询间隔至少 5 秒，沟通后最短等待至少 5 秒。
+    next.inboxWatchIntervalSeconds = Math.max(5, Number(next.inboxWatchIntervalSeconds) || DEFAULT_CONFIG.inboxWatchIntervalSeconds);
+    next.inboxMinWaitSeconds = Math.max(5, Number(next.inboxMinWaitSeconds) || DEFAULT_CONFIG.inboxMinWaitSeconds);
     // 追加文本保留换行，避免和公司名归一化共用会压平换行的 normalizeText。
     next.resumeImageFollowUpText = normalizeMessageText(next.resumeImageFollowUpText);
 
@@ -2866,6 +2887,8 @@
             <label class="za-check"><input data-field="skipContacted" type="checkbox"> 跳过已沟通 HR</label>
             <label class="za-check"><input data-field="listOnlyMode" type="checkbox"> 招聘页只沟通不跳转（图片和追加语句留给消息页补发）</label>
             <p class="za-hint">开启后招聘页只点「沟通」，靠 BOSS 自动打招呼发招呼语，平台弹「已向BOSS发送消息」时脚本点「留在本页」，全程不离开岗位列表，筛选条件和求职期望不会丢。图片和追加语句请在消息页点「开始」批量补发。<b>需要先在 BOSS 设置里打开「自动打招呼」</b>，否则点沟通仍会跳转。</p>
+            <label class="za-check"><input data-field="inboxWatchMode" type="checkbox"> 消息页自动监听（招聘页一沟通，这边自动补图片）</label>
+            <p class="za-hint">开启后只要停在消息页就会一直盯着队列：招聘页沟通成功会立刻通知这里，轮询间隔只是兜底。监听期间脚本会自己切换会话，<b>别在同一个消息页手动聊天</b>；想停就在面板点「停止」。</p>
             <label class="za-check"><input data-field="workerTabMode" type="checkbox"> 聊天页用新标签页发送（岗位列表不跳转）</label>
             <p class="za-hint">上一版的发送方式：点沟通时让 BOSS 在新标签页打开聊天，由那个标签页发完自动关闭。开启上面的「只沟通模式」后本项不再生效。</p>
             <label class="za-check"><input data-field="collectGreetedJobs" type="checkbox"> 收集已打招呼岗位信息</label>
@@ -2878,6 +2901,8 @@
               <label>聊天重试次数<input data-field="chatOpenRetries" type="number" min="0" step="1"></label>
               <label>最大沟通数<input data-field="maxCount" type="number" min="0" step="1"></label>
               <label title="消息页只补发这段时间内沟通过的岗位">补发窗口(分钟)<input data-field="inboxWindowMinutes" type="number" min="1" step="10"></label>
+              <label title="自动监听时的兜底轮询间隔，通知会立即触发">监听间隔(秒)<input data-field="inboxWatchIntervalSeconds" type="number" min="5" step="5"></label>
+              <label title="沟通后至少等这么久再补发，等 BOSS 把新会话排进消息列表">沟通后等待(秒)<input data-field="inboxMinWaitSeconds" type="number" min="5" step="5"></label>
               <label>列表刷新上限<input data-field="maxListRefresh" type="number" min="0" step="1" title="当前列表耗尽后最多整页刷新次数，0 表示不限制"></label>
               <label>长休息概率(%)<input data-field="randomBreakChance" type="number" min="0" max="100" step="1" title="每次沟通后按概率插入一次较长停顿，0 表示关闭"></label>
               <label>长休息最小(秒)<input data-field="randomBreakMin" type="number" min="1" step="1"></label>
@@ -4685,7 +4710,14 @@
   // 会话定位依赖 BOSS 消息页结构：会话项 ul[role=group] li[role=listitem] 内含 .friend-content-warp，
   // HR 名在 .name-text，公司在 .name-box span:nth-child(2)，点头像 .figure 切会话。
   const InboxService = {
-    async run() {
+    // 找不到会话的累计次数（按 jobKey）。BOSS 的新会话要过一会儿才排进消息列表，
+    // 重试几次仍然没有才提示用户刷新，避免第一轮就吓人。
+    missingCounts: new Map(),
+
+    // options.records：调用方已经筛好的一批记录（监听模式用），不传就自己读队列。
+    // options.fromWatcher：监听模式，结束时不动 RunState（那是招聘页那边的运行状态）。
+    async run(options) {
+      const opts = options || {};
       const epoch = runtime.runEpoch;
       runtime.automationLoopActive = true;
       UI.setRunning(true);
@@ -4702,9 +4734,10 @@
         await Database.open();
         await Database.ensureStorageAvailable();
 
-        const queue = await this.loadQueue();
+        const queue = Array.isArray(opts.records) ? opts.records : await this.loadQueue();
         if (!queue.length) {
-          UI.setStatus(`最近 ${config.inboxWindowMinutes} 分钟内没有待补发的岗位`, 'warn');
+          // 监听模式是常态空跑，不要每次都刷一条黄色提示。
+          if (!opts.fromWatcher) UI.setStatus(`最近 ${config.inboxWindowMinutes} 分钟内没有待补发的岗位`, 'warn');
           this.finish();
           return;
         }
@@ -4720,6 +4753,7 @@
         logDebugEvent('inbox_run_start', {
           count: queue.length,
           windowMinutes: Number(config.inboxWindowMinutes),
+          fromWatcher: Boolean(opts.fromWatcher),
           first: queue.slice(0, 3).map((item) => ({
             jobName: item.jobName,
             company: item.company,
@@ -4737,7 +4771,7 @@
             `补发 ${index + 1}/${queue.length}：${record.jobName || record.company || '未知岗位'}`,
             'info',
           );
-          const outcome = await this.processRecord(record);
+          const outcome = await this.processRecord(record, { quiet: Boolean(opts.fromWatcher) });
           if (outcome === 'sent') sentCount += 1;
           else skippedCount += 1;
           // 每个会话之间留一点拟人停顿。
@@ -4747,14 +4781,19 @@
         if (runtime.stopRequested || epoch !== runtime.runEpoch) return;
 
         UI.setStatus(`补发完成：已发 ${sentCount} 个，跳过 ${skippedCount} 个`, sentCount ? 'ok' : 'warn');
-        logDebugEvent('inbox_run_done', { sentCount, skippedCount });
-        RunState.stop('消息页补发完成');
+        logDebugEvent('inbox_run_done', { sentCount, skippedCount, fromWatcher: Boolean(opts.fromWatcher) });
+        // 只在本页没在跑招聘页流程时收尾运行状态：RunState 是两个标签页共用的，
+        // 这里写 stop 会把招聘页那边正在跑的 active 抹成 false。
+        const state = RunState.load() || {};
+        if (!state.active) RunState.stop('消息页补发完成');
         this.finish();
+        return { sentCount, skippedCount };
       } catch (error) {
         console.warn('[ZhipinAuto] 消息页补发失败', error);
         logDebugEvent('inbox_run_error', { message: error && error.message || String(error) }, 'warn');
         UI.setStatus(error && error.message || '消息页补发失败', 'warn');
         this.finish();
+        return { error: error && error.message || String(error) };
       }
     },
 
@@ -4869,7 +4908,8 @@
       };
     },
 
-    async processRecord(record) {
+    async processRecord(record, options) {
+      const opts = options || {};
       const jobKey = normalizeText(record.jobKey) || normalizeText(`${record.jobName}|${record.company}`);
 
       // 本地已经有发送记录：直接跳过，保证重复启动不会二次发图。
@@ -4883,15 +4923,26 @@
       const target = await this.locateConversation(record);
       if (!target) {
         // 会话还没出现在列表里（可能被折叠 / 需要滚动）：跳过并留痕，不猜着发。
+        const attempts = (this.missingCounts.get(jobKey) || 0) + 1;
+        this.missingCounts.set(jobKey, attempts);
         logDebugEvent('inbox_conversation_missing', {
           jobKey,
+          attempts,
           jobName: record.jobName,
           company: record.company,
           bossName: record.bossName,
         }, 'warn');
-        UI.setStatus(`消息列表里没找到 ${record.bossName || record.company || '该岗位'} 的会话，已跳过`, 'warn');
+        if (!opts.quiet || attempts >= 3) {
+          UI.setStatus(
+            attempts >= 3
+              ? `消息列表里始终没出现 ${record.bossName || record.company || '该岗位'} 的会话，刷新一下消息页再试`
+              : `消息列表里还没出现 ${record.bossName || record.company || '该岗位'} 的会话，稍后重试`,
+            'warn',
+          );
+        }
         return 'skipped';
       }
+      this.missingCounts.delete(jobKey);
 
       await this.openConversation(target);
       if (runtime.stopRequested) return 'skipped';
@@ -4954,6 +5005,126 @@
     },
   };
 
+  // 招聘页沟通成功后打一下信号：localStorage 的写入会以 storage 事件的形式
+  // 广播给同源的其它标签页（写入页自己收不到），正好用来叫醒消息页的监听器。
+  function notifyInboxWatcher() {
+    try {
+      localStorage.setItem(APP.inboxPingKey, String(Date.now()));
+    } catch (_) {}
+  }
+
+  // 消息页自动监听：一直盯着队列，招聘页一沟通完就自动补图片 + 追加语句。
+  // 两路触发：storage 事件（跨标签页，立即）+ 定时轮询（兜底，间隔可配）。
+  // 与一次性补发的区别只有三点：不写 RunState、支持空队列静默、批次之间保留监听状态。
+  const InboxWatcher = {
+    timer: 0,
+    started: false,
+    storageBound: false,
+
+    start(reason) {
+      // 监听属于「只沟通模式」的下半段：老流程（列表页直接跳聊天页发送）不能被它抢活。
+      if (!config.listOnlyMode || !isChatPage() || !config.inboxWatchMode) return false;
+      if (this.started) return true;
+      this.started = true;
+      runtime.inboxWatchActive = true;
+      runtime.inboxWatchManualStop = false;
+      this.bindStorage();
+      logDebugEvent('inbox_watch_start', {
+        reason,
+        intervalSeconds: Number(config.inboxWatchIntervalSeconds),
+        minWaitSeconds: Number(config.inboxMinWaitSeconds),
+      });
+      UI.setStatus(
+        `消息页监听中（${config.inboxWatchIntervalSeconds} 秒兜底轮询）：招聘页一沟通，这里自动补图片`,
+        'info',
+      );
+      this.tick('start');
+      this.schedule();
+      return true;
+    },
+
+    // 停掉定时器但保留“监听过”的状态判断，供 start/stop 复用。
+    clearTimer() {
+      if (this.timer) {
+        clearInterval(this.timer);
+        this.timer = 0;
+      }
+    },
+
+    schedule() {
+      this.clearTimer();
+      const seconds = Math.max(5, Number(config.inboxWatchIntervalSeconds) || 20);
+      this.timer = setInterval(() => this.tick('timer'), seconds * 1000);
+    },
+
+    // manual：用户按的「停止」，此时要记住“别再自动接管”，否则刷新一下又自己跑起来。
+    stop(reason, options) {
+      const manual = Boolean(options && options.manual);
+      this.clearTimer();
+      const wasStarted = this.started;
+      this.started = false;
+      runtime.inboxWatchActive = false;
+      if (manual) runtime.inboxWatchManualStop = true;
+      if (wasStarted) logDebugEvent('inbox_watch_stop', { reason, manual });
+    },
+
+    bindStorage() {
+      if (this.storageBound) return;
+      this.storageBound = true;
+      pageWindow.addEventListener('storage', (event) => {
+        if (!event || event.key !== APP.inboxPingKey) return;
+        this.tick('notify');
+      });
+    },
+
+    // 页面加载 / 刷新 / 路由切换后自动接管：只要开关开着、停在消息页、用户没按过停止。
+    autoStart(reason) {
+      if (!config.listOnlyMode || !config.inboxWatchMode || !isChatPage()) return false;
+      if (this.started) return true;
+      if (runtime.inboxWatchManualStop || runtime.stopRequested) return false;
+      // 等聊天列表渲染出来再接管，否则第一轮必然读不到会话。
+      setTimeout(() => this.start(reason || 'auto'), 1200);
+      return true;
+    },
+
+    // 一次补发 = 一个批次。批次进行中不重入，避免通知和轮询各跑一遍。
+    async tick(reason) {
+      if (!this.started || runtime.stopRequested) return;
+      if (runtime.automationLoopActive) return;
+      if (!isChatPage() || !config.listOnlyMode) return;
+
+      try {
+        await Database.open();
+        const queue = await InboxService.loadQueue();
+        if (!queue.length) return;
+
+        // 刚沟通的会话还没排进 BOSS 的消息列表，先等一会儿，避免每轮都白跑一次匹配。
+        const minWaitMs = Math.max(5, Number(config.inboxMinWaitSeconds) || 25) * 1000;
+        const now = Date.now();
+        const ready = queue.filter((record) => now - InboxService.timeOf(record) >= minWaitMs);
+        if (!ready.length) {
+          logDebugEvent('inbox_watch_waiting', { reason, pending: queue.length }, 'info');
+          return;
+        }
+
+        const result = await InboxService.run({ records: ready, fromWatcher: true });
+        if (!this.started) return;
+        if (result && typeof result.sentCount === 'number') {
+          UI.setStatus(
+            `监听中：本轮已发 ${result.sentCount} 个，跳过 ${result.skippedCount} 个`,
+            result.sentCount ? 'ok' : 'info',
+          );
+        }
+      } catch (error) {
+        console.warn('[ZhipinAuto] 消息页监听失败', error);
+        logDebugEvent('inbox_watch_error', {
+          reason,
+          message: error && error.message || String(error),
+        }, 'warn');
+      }
+    },
+  };
+
   // 自动化状态机：list -> chat -> returning -> list。
   // list：遍历岗位卡片并点击沟通；chat：在聊天页发送问候；returning：发送后回到岗位列表。
   // BOSS 的沟通按钮会触发页面跳转，状态必须写入 localStorage，脚本重载后才能继续。
@@ -4974,9 +5145,11 @@
         return;
       }
 
-      // 只沟通模式下，消息页点「开始」= 批量补发图片和追加语句。
+      // 只沟通模式下，消息页点「开始」= 补发图片和追加语句。
+      // 开了自动监听就转成常驻监听（内部会立刻跑一次），否则只跑这一轮。
       if (config.listOnlyMode && isChatPage()) {
-        InboxService.run();
+        if (!InboxWatcher.start('manual')) InboxService.run();
+        else UI.setStatus('消息页监听已启动：招聘页一沟通，这里自动补图片', 'info');
         return;
       }
 
@@ -5057,8 +5230,19 @@
 
     // 停止自动化：写入 RunState，并解锁 UI。
     stop(reason, options) {
+      // 消息页的空闲监听可以单独停：不写 RunState，免得把招聘页那边正在跑的 active 一起抹掉。
+      // 批次正在发送时（automationLoopActive）不走这条，按完整停止处理。
+      if (isChatPage() && InboxWatcher.started && !runtime.automationLoopActive) {
+        InboxWatcher.stop(reason || '已停止', { manual: Boolean(options && options.manual) });
+        UI.setRunning(false);
+        if (options && options.manual) UI.lockStatus('消息页监听已停止', 'warn');
+        return;
+      }
+
       runtime.stopRequested = true;
       runtime.automationLoopActive = false;
+      // 停止也要掐掉消息页监听，否则停了之后定时器还在后台盯着队列。
+      InboxWatcher.stop(reason || '已停止', { manual: Boolean(options && options.manual) });
       // 代次 +1：把当前还在跑的循环判为过期，避免它们回来继续。
       runtime.runEpoch = Number(runtime.runEpoch || 0) + 1;
       RunState.stop(reason || '已停止');
@@ -5578,6 +5762,8 @@
           pendingRawJob: null,
         },
       )));
+      // 叫醒消息页的监听器：它读到这条记录就会自己去补图片和追加语句。
+      notifyInboxWatcher();
       scrollAheadByJobKey(scanKey);
       return 'processed';
     },
@@ -11965,6 +12151,18 @@
       normalizeJobScaleValue,
       parseJobKeywordList,
       jobKeywordMatches,
+      // 消息页补发用例：会话列表解析与匹配打分（返回纯对象，避免把 DOM 节点传出测试页）。
+      inboxGetConversations() {
+        return InboxService.getConversations().map((item) => ({
+          name: item.name,
+          company: item.company,
+          jobName: item.jobName,
+        }));
+      },
+      inboxFindConversation(record) {
+        const found = InboxService.findConversation(record || {});
+        return found ? { name: found.name, company: found.company, jobName: found.jobName } : null;
+      },
       resetDialogThrottle() {
         runtime.lastBossDialogDismissAt = 0;
       },
@@ -11981,5 +12179,10 @@
     const allowed = syncAllowedPageUi();
     // 恢复流程内部会按页面阶段等待对应 DOM，无需在 pageshow 后再盲等固定时间。
     if (wasMounted && allowed && isAllowedDisplayPage()) Automation.resumeIfNeeded('pageshow');
+    // 从 BFCache 回来或前台切回来时，把消息页监听补上（定时器在后台会被浏览器节流）。
+    if (wasMounted && allowed) InboxWatcher.autoStart('pageshow');
   });
+
+  // 页面被卸载/进入 BFCache 时掐掉定时器，别让它在后台空转。
+  pageWindow.addEventListener('pagehide', () => InboxWatcher.clearTimer());
 })();

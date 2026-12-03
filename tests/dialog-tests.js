@@ -267,6 +267,64 @@
     const greetingDialog = api.findBossPlatformDialog();
     const continueButton = api.findGreetingSentContinueButton(greetingDialog);
     assert('图片补发定位继续沟通', continueButton && api.getDialogButtonLabel(continueButton) === '继续沟通', continueButton && api.getDialogButtonLabel(continueButton));
+
+    // 16. 消息页批量补发：会话列表解析 + 岗位与会话的匹配打分。
+    clearStage();
+    stage.innerHTML = `
+      <ul role="group">
+        <li role="listitem">
+          <div class="friend-content-warp">
+            <div class="figure"></div>
+            <div class="name-box"><span class="name-text">王女士</span><span>武汉星野科技</span></div>
+            <div class="job-name">Java后端开发</div>
+          </div>
+        </li>
+        <li role="listitem">
+          <div class="friend-content-warp">
+            <div class="figure"></div>
+            <div class="name-box"><span class="name-text">李先生</span><span>云栖网络</span></div>
+            <div class="job-name">Go开发</div>
+          </div>
+        </li>
+        <li role="listitem"><div class="notice">不是会话项</div></li>
+      </ul>
+    `;
+    const conversations = api.inboxGetConversations();
+    assert('会话列表只取会话项', conversations.length === 2, JSON.stringify(conversations));
+    assert(
+      '会话解析 HR 名与公司',
+      conversations[0].name === '王女士' && conversations[0].company === '武汉星野科技',
+      JSON.stringify(conversations[0]),
+    );
+    const matched = api.inboxFindConversation({ bossName: '王女士', company: '星野', jobName: 'Java' });
+    assert('按 HR 名匹配会话', matched && matched.name === '王女士', JSON.stringify(matched));
+
+    const byCompany = api.inboxFindConversation({ bossName: '', company: '云栖网络', jobName: '' });
+    assert('HR 名缺失时按公司匹配', byCompany && byCompany.name === '李先生', JSON.stringify(byCompany));
+
+    const noMatch = api.inboxFindConversation({ bossName: '张先生', company: '不存在的公司' });
+    assert('无匹配会话返回 null', noMatch === null, JSON.stringify(noMatch));
+
+    // 17. 同名同公司多个会话时分不出目标：必须拒绝发送，而不是猜一个。
+    clearStage();
+    stage.innerHTML = `
+      <ul role="group">
+        <li role="listitem">
+          <div class="friend-content-warp">
+            <div class="figure"></div>
+            <div class="name-box"><span class="name-text">王女士</span><span>某某科技</span></div>
+          </div>
+        </li>
+        <li role="listitem">
+          <div class="friend-content-warp">
+            <div class="figure"></div>
+            <div class="name-box"><span class="name-text">王女士</span><span>某某科技</span></div>
+          </div>
+        </li>
+      </ul>
+    `;
+    const ambiguous = api.inboxFindConversation({ bossName: '王女士', company: '某某科技', jobName: '' });
+    assert('会话并列时拒绝匹配', ambiguous === null, JSON.stringify(ambiguous));
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }
