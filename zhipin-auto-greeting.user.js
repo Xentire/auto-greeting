@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.3.9
+// @version      0.3.10
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.3.9',
+    version: '0.3.10',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -180,15 +180,17 @@
   const CONFIG_FIELD_KEY_SET = new Set(CONFIG_FIELD_KEYS);
   const STRUCTURED_CONFIG_FIELD_KEYS = new Set(['customApiParams', 'customApiHeaders']);
 
-  // 标签页身份：sessionStorage 天然按标签页隔离，用来区分「列表页」和「被它打开的聊天页」。
-  // 同一标签页内的路由跳转/刷新保持不变，所以可以用它判断“这一单是不是本页发起的”。
+  // 标签页身份：用 window.name 承载，因为它是唯一“同标签页保留、新标签页为空”的标记。
+  // 注意：不能用 sessionStorage —— 浏览器打开新标签页（window.open / target="_blank"）时会把
+  // opener 的 sessionStorage 复制一份过去，两个标签页会拿到同一个 id，归属判断直接失效。
+  // 同一标签页内的路由跳转和刷新都会保留 window.name，正好用来判断“这一单是不是本页发起的”。
   function resolveTabId() {
-    const storageKey = '__za_tab_id__';
+    const prefix = '__za_tab__:';
     try {
-      const existing = sessionStorage.getItem(storageKey);
-      if (existing) return existing;
+      const current = String(pageWindow.name || '');
+      if (current.startsWith(prefix)) return current.slice(prefix.length);
       const next = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      sessionStorage.setItem(storageKey, next);
+      pageWindow.name = prefix + next;
       return next;
     } catch (_) {
       return `mem-${Math.random().toString(36).slice(2, 10)}`;
@@ -4732,6 +4734,8 @@
         resumeImageSendingAt: 0,
         // 上一轮的工作标签页令牌必须清掉，否则新的一轮会以为任务已被别处认领而卡住。
         pendingTab: null,
+        // 上一轮的归属标签页也要清掉：否则本轮 resumeIfNeeded 会因为“任务归别人”直接不跑。
+        ownerTabId: '',
         startedAt: nowIso(),
       });
 
@@ -4770,10 +4774,15 @@
       if (!tab || tab.status !== 'opening') return false;
       if (!state.pendingJob || !isChatPage()) return false;
 
-      // 只认「被别的页面打开」或「全新会话历史」的标签页，避免误判同标签页跳转进来的聊天页。
-      const openedByPage = Boolean(pageWindow.opener && !pageWindow.opener.closed);
-      const freshHistory = Number(pageWindow.history.length) <= 1;
-      if (!openedByPage && !freshHistory) return false;
+      // 关键判据：本页 tabId 必须和发起页不同，才说明这是“被打开的新标签页”。
+      // 同标签页跳转进来的聊天页 tabId 不变，必须走原来的聊天页恢复流程。
+      if (tab.starterTabId && tab.starterTabId === runtime.tabId) return false;
+      // 老版本写入的令牌没有 starterTabId：退回 opener / 会话历史判断，避免旧状态卡住。
+      if (!tab.starterTabId) {
+        const openedByPage = Boolean(pageWindow.opener && !pageWindow.opener.closed);
+        const freshHistory = Number(pageWindow.history.length) <= 1;
+        if (!openedByPage && !freshHistory) return false;
+      }
 
       const jobKey = getResumeImageJobKey(state.pendingJob);
       if (tab.jobKey && jobKey && tab.jobKey !== jobKey) return false;
@@ -4852,17 +4861,18 @@
       } catch (_) {}
       await sleep(300);
       if (!pageWindow.closed) {
-        // 极少数情况下会走进这里：浏览器丢了 opener，或本来就是同标签页跳转被误判成工作标签页。
-        // 这时候不能傻等用户手动关，直接把本页导航回岗位列表，让流程继续跑。
-        const looksLikeWorkerTab = Boolean(pageWindow.opener) || Number(pageWindow.history.length) <= 1;
-        if (!looksLikeWorkerTab) {
+        // 兜底：如果本页 tabId 和发起页相同，说明这根本不是新标签页（是同一页被误判），
+        // 那就别停在这里，导航回岗位列表继续跑。
+        const isOtherTab = Boolean(tab.starterTabId) && tab.starterTabId !== runtime.tabId;
+        if (!isOtherTab) {
           runtime.workerMode = false;
           UI.setStatus('发送完成，正在返回岗位列表...', 'ok');
           await this.completeReturnToList(RunState.load(), 'worker-tab-not-closable');
           return;
         }
-        // 浏览器禁止关闭非脚本打开的标签页时，提示用户手动关，自动化不受影响。
-        UI.setStatus('发送完成，本标签页无法自动关闭，请手动关闭', 'warn');
+        // 确认是另一个标签页但浏览器拒绝关闭：提示用户手动关。
+        // 注意这里绝不能导航去岗位列表，否则用户会看到「又跳到了一个新标签页」。
+        UI.setStatus('发送完成，本标签页无法自动关闭，请手动关闭（岗位列表已继续运行）', 'warn');
       }
     },
 
@@ -4880,15 +4890,24 @@
         state = RunState.load();
         if (!state || !state.active) return;
 
-        // 工作标签页任务是“一次性”的：任务已被认领（working）或已结束时，本页一律不动，
-        // 避免 boot / pageshow 各触发一次恢复导致同一岗位发两遍。
-        const pendingTabStatus = state.pendingTab && state.pendingTab.status;
+        // 工作标签页任务是“一次性”的，但要分三种情况：
+        //   fallback + 本页就是发起页 → 列表页自己回落，清掉令牌按普通聊天页流程继续；
+        //   working / done / failed → 这单已经被别的标签页认领或结束，本页一律不动；
+        //   其它 + 停在列表页 → 过期令牌，清掉重来。
+        const pendingTab = state.pendingTab;
+        const pendingTabStatus = pendingTab && pendingTab.status;
         if (pendingTabStatus && pendingTabStatus !== 'opening') {
-          if (isJobListRoute()) {
-            // 列表页刷新后留下的过期令牌：清掉，按正常流程继续。
+          const sameAsStarter = !pendingTab.starterTabId || pendingTab.starterTabId === runtime.tabId;
+          if (pendingTabStatus === 'fallback' && sameAsStarter) {
+            RunState.patch({ pendingTab: null });
+          } else if (isJobListRoute()) {
             RunState.patch({ pendingTab: null });
           } else {
-            logDebugEvent('resume_skipped_worker_task', { reason, pendingTabStatus }, 'warn');
+            logDebugEvent('resume_skipped_worker_task', {
+              reason,
+              pendingTabStatus,
+              sameAsStarter,
+            }, 'warn');
             return;
           }
         }
@@ -5307,7 +5326,14 @@
         // 同标签页流程由本页独占这一单；新标签页流程先留空，等聊天页认领后自己写上。
         ownerTabId: config.workerTabMode ? '' : runtime.tabId,
         pendingTab: workerToken
-          ? { token: workerToken, jobKey: getResumeImageJobKey(job), openedAt: Date.now(), status: 'opening' }
+          ? {
+            token: workerToken,
+            jobKey: getResumeImageJobKey(job),
+            openedAt: Date.now(),
+            status: 'opening',
+            // 记录发起页身份：新标签页的 tabId 一定和它不同，同标签页跳转则相同。
+            starterTabId: runtime.tabId,
+          }
           : null,
       });
 
@@ -5319,6 +5345,9 @@
           job: summarizeJobForDebug(job),
           chatButtonText: buttonText,
           workerToken,
+          tabId: runtime.tabId,
+          // 有没有可识别的聊天页链接：没有的话 BOSS 很可能用 JS 直接跳转，这次就会走回落。
+          chatLinkHref: findChatLinkHref(chatButton),
         });
         UI.setStatus(`正在新标签页打开聊天：${job.jobName || '未知岗位'}`, 'info');
 
@@ -5326,10 +5355,13 @@
           return this.awaitWorkerTabResult(workerToken, job, cardDomInfo, cursorIndex, scanKey);
         }
 
-        // 页面没有开新标签页（或没被脚本接管）：撤销令牌，回落到同标签页老流程。
-        // 令牌必须清空，否则同标签页跳转过去的聊天页会被“任务已被别处认领”的守卫挡住；
-        // 同时把归属写成本页，万一刚才其实开出了一个慢半拍的标签页，它也不会再抢这单。
-        RunState.patch({ pendingTab: null, ownerTabId: runtime.tabId });
+        // BOSS 没开新标签页（本页直接跳到聊天页），或者新标签页没被接管：回落到同标签页老流程。
+        // 令牌改成 fallback 而不是清空：万一是新标签页启动慢了半拍，它看到 fallback 就不会再抢这单，
+        // 本页（starterTabId 相同）看到 fallback 则继续按普通聊天页流程走。
+        RunState.patch({
+          pendingTab: Object.assign({}, RunState.load()?.pendingTab || {}, { status: 'fallback', fallbackAt: Date.now() }),
+          ownerTabId: runtime.tabId,
+        });
         logDebugEvent('worker_tab_fallback', { workerToken, job: summarizeJobForDebug(job) }, 'warn');
       } else {
         clickElement(chatButton);
@@ -9225,6 +9257,26 @@
     runtime.scriptClickAt = Date.now();
     // 允许开新标签页时同时放行 window.open：沟通按钮走新标签页是“工作标签页模式”的前提。
     if (options && options.allowNewTab) runtime.allowNewTabAt = Date.now();
+  }
+
+  // 找沟通按钮自带的聊天页链接：BOSS 的「沟通 / 继续沟通」多数是 <a>，也是判断
+  // “点击后会开新标签页还是本页跳转”的唯一线索，调试日志里会带上这个值。
+  function findChatLinkHref(element) {
+    let node = element;
+    while (node && node !== document.body) {
+      if (node.tagName === 'A') {
+        const href = String(node.getAttribute('href') || '');
+        if (/\/web\/geek\/chat\b/.test(href)) {
+          try {
+            return new URL(href, location.href).href;
+          } catch (_) {
+            return href;
+          }
+        }
+      }
+      node = node.parentElement;
+    }
+    return '';
   }
 
   // 脚本点击前把“聊天页链接”的 target 临时改成当前标签页，点击结束后恢复。
