@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.4.0
+// @version      0.4.1
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.4.0',
+    version: '0.4.1',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -145,6 +145,8 @@
     // 只沟通模式：招聘页只点「沟通」（依靠 BOSS 自动打招呼发招呼语 + 弹窗留在此页），
     // 绝不进入聊天页；图片和追加语句统一留给消息页批量补发。
     listOnlyMode: true,
+    // 消息页补发的时间窗口（分钟）：只处理这个时间段内沟通过的岗位。
+    inboxWindowMinutes: 120,
     // 当前列表扫完后是否整页刷新续跑；刷新次数上限 0 表示不限制。
     autoRefreshOnExhausted: true,
     maxListRefresh: 5,
@@ -391,6 +393,8 @@
     next.workerTabMode = next.workerTabMode !== false;
     // 只沟通模式默认开启：缺字段按 true 处理。
     next.listOnlyMode = next.listOnlyMode !== false;
+    // 消息页补发窗口：至少 1 分钟，默认 120。
+    next.inboxWindowMinutes = Math.max(1, Number(next.inboxWindowMinutes) || DEFAULT_CONFIG.inboxWindowMinutes);
     // 追加文本保留换行，避免和公司名归一化共用会压平换行的 normalizeText。
     next.resumeImageFollowUpText = normalizeMessageText(next.resumeImageFollowUpText);
 
@@ -2853,7 +2857,7 @@
               <div class="za-hint za-image-result" data-role="resumeImageResult" hidden></div>
               <label class="za-label">图片后追加一句话（留空则只发图片）</label>
               <textarea data-field="resumeImageFollowUpText" rows="2" placeholder="支持 {jobName}、{company} 等占位符，例如：简历已附上，期待您的回复～"></textarea>
-              <p class="za-hint">勾选「发送我设置的招呼语」时固定三步：招呼语文本 → 一张简历图片 → 下方追加语句；取消勾选则只发简历图片和追加语句（把招呼语交给 BOSS 自动打招呼）。无论哪种情况，检测到平台已自动发过招呼语（“已向BOSS发送消息”弹窗）都会跳过文本，避免两条招呼。图片只保存在本机浏览器 IndexedDB；若平台限制发图，会在面板显示原因，不影响已发出的招呼语。</p>
+              <p class="za-hint">勾选「发送我设置的招呼语」时固定三步：招呼语文本 → 一张简历图片 → 下方追加语句；取消勾选则只发简历图片和追加语句（把招呼语交给 BOSS 自动打招呼）。开启「招聘页只沟通不跳转」后，这三步统一在消息页补发时执行（平台那条自动招呼已经在列表页发过了，这里的招呼语是你自己的常用语）。图片只保存在本机浏览器 IndexedDB；若平台限制发图，会在面板显示原因，不影响已发出的招呼语。</p>
             </div>
           </section>
 
@@ -2873,6 +2877,7 @@
               <label>等待上限(秒)<input data-field="waitTimeout" type="number" min="2" step="1"></label>
               <label>聊天重试次数<input data-field="chatOpenRetries" type="number" min="0" step="1"></label>
               <label>最大沟通数<input data-field="maxCount" type="number" min="0" step="1"></label>
+              <label title="消息页只补发这段时间内沟通过的岗位">补发窗口(分钟)<input data-field="inboxWindowMinutes" type="number" min="1" step="10"></label>
               <label>列表刷新上限<input data-field="maxListRefresh" type="number" min="0" step="1" title="当前列表耗尽后最多整页刷新次数，0 表示不限制"></label>
               <label>长休息概率(%)<input data-field="randomBreakChance" type="number" min="0" max="100" step="1" title="每次沟通后按概率插入一次较长停顿，0 表示关闭"></label>
               <label>长休息最小(秒)<input data-field="randomBreakMin" type="number" min="1" step="1"></label>
@@ -4669,6 +4674,286 @@
     },
   };
 
+  // 安全读取元素文本，元素缺失时返回空串（会话项字段不保证都存在）。
+  function textOf(element) {
+    if (!element) return '';
+    return String(element.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  // 消息页批量补发：把招聘页「只沟通」留下的岗位，按沟通时间从早到晚逐个补图片 + 追加语句。
+  // 队列来自 IndexedDB 里的 greeted_pending_resume 记录（含 greetedAt），所以天然就是“最近这段时间的沟通”。
+  // 会话定位依赖 BOSS 消息页结构：会话项 ul[role=group] li[role=listitem] 内含 .friend-content-warp，
+  // HR 名在 .name-text，公司在 .name-box span:nth-child(2)，点头像 .figure 切会话。
+  const InboxService = {
+    async run() {
+      const epoch = runtime.runEpoch;
+      runtime.automationLoopActive = true;
+      UI.setRunning(true);
+      UI.setStatus('消息页补发：正在读取待补发岗位...', 'info');
+
+      try {
+        // 只沟通模式把图片这一步推迟到了这里：没开图片就没有可补发的内容，早点说清楚。
+        if (!config.resumeImageEnabled) {
+          UI.setStatus('消息页补发需要先开启「简历图片」，否则没有可补发的内容', 'warn');
+          this.finish();
+          return;
+        }
+
+        await Database.open();
+        await Database.ensureStorageAvailable();
+
+        const queue = await this.loadQueue();
+        if (!queue.length) {
+          UI.setStatus(`最近 ${config.inboxWindowMinutes} 分钟内没有待补发的岗位`, 'warn');
+          this.finish();
+          return;
+        }
+
+        // 会话列表没渲染出来就别开始，否则每个岗位都会匹配失败。
+        if (!this.getConversations().length) {
+          UI.setStatus('没找到消息页的会话列表，请确认停在「消息」页后重试', 'warn');
+          this.finish();
+          return;
+        }
+
+        UI.setStatus(`待补发 ${queue.length} 个岗位，按沟通时间从早到晚处理`, 'info');
+        logDebugEvent('inbox_run_start', {
+          count: queue.length,
+          windowMinutes: Number(config.inboxWindowMinutes),
+          first: queue.slice(0, 3).map((item) => ({
+            jobName: item.jobName,
+            company: item.company,
+            greetedAt: item.greetedAt,
+          })),
+        });
+
+        let sentCount = 0;
+        let skippedCount = 0;
+
+        for (let index = 0; index < queue.length; index += 1) {
+          if (runtime.stopRequested || epoch !== runtime.runEpoch) break;
+          const record = queue[index];
+          UI.setStatus(
+            `补发 ${index + 1}/${queue.length}：${record.jobName || record.company || '未知岗位'}`,
+            'info',
+          );
+          const outcome = await this.processRecord(record);
+          if (outcome === 'sent') sentCount += 1;
+          else skippedCount += 1;
+          // 每个会话之间留一点拟人停顿。
+          await sleep(900 + Math.random() * 900);
+        }
+
+        if (runtime.stopRequested || epoch !== runtime.runEpoch) return;
+
+        UI.setStatus(`补发完成：已发 ${sentCount} 个，跳过 ${skippedCount} 个`, sentCount ? 'ok' : 'warn');
+        logDebugEvent('inbox_run_done', { sentCount, skippedCount });
+        RunState.stop('消息页补发完成');
+        this.finish();
+      } catch (error) {
+        console.warn('[ZhipinAuto] 消息页补发失败', error);
+        logDebugEvent('inbox_run_error', { message: error && error.message || String(error) }, 'warn');
+        UI.setStatus(error && error.message || '消息页补发失败', 'warn');
+        this.finish();
+      }
+    },
+
+    finish() {
+      runtime.automationLoopActive = false;
+      UI.setRunning(false);
+    },
+
+    // 队列：最近窗口内“已沟通、待补发”的记录，按沟通时间升序（先补最早的）。
+    async loadQueue() {
+      const records = await Database.getAll('jobRecords');
+      const windowMs = Math.max(1, Number(config.inboxWindowMinutes) || 120) * 60000;
+      const now = Date.now();
+
+      return (Array.isArray(records) ? records : [])
+        .filter((record) => record && record.status === 'greeted_pending_resume')
+        .filter((record) => {
+          const at = this.timeOf(record);
+          return at > 0 && now - at <= windowMs;
+        })
+        .sort((a, b) => this.timeOf(a) - this.timeOf(b));
+    },
+
+    timeOf(record) {
+      const text = record && (record.greetedAt || record.updatedAt || record.createdAt) || '';
+      return Date.parse(text) || 0;
+    },
+
+    // 读会话列表；BOSS 的会话项是 li[role=listitem]，正文包在 .friend-content-warp 里。
+    getConversations() {
+      const nodes = Array.from(document.querySelectorAll('ul[role="group"] li[role="listitem"]'));
+      return nodes
+        .filter((node) => node.querySelector('.friend-content-warp'))
+        .map((node) => ({
+          node,
+          name: normalizeText(textOf(node.querySelector('.name-text'))),
+          company: normalizeText(textOf(node.querySelector('.name-box span:nth-child(2)'))),
+          jobName: normalizeText(textOf(node.querySelector('.job-name'))),
+        }));
+    },
+
+    // 用 HR 名 + 公司 + 岗位名打分匹配，分数相同取靠前（最近的会话）。
+    // 最高分并列说明没法确定是哪个会话：宁可不发，也不能把简历发给别的 HR。
+    findConversation(record) {
+      const items = this.getConversations();
+      if (!items.length) return null;
+
+      const company = normalizeText(record.company);
+      const bossName = normalizeText(record.bossName);
+      const jobName = normalizeText(record.jobName);
+
+      const scored = items.map((item) => {
+        let score = 0;
+        if (bossName && item.name && (item.name.includes(bossName) || bossName.includes(item.name))) score += 4;
+        if (company && item.company && (item.company.includes(company) || company.includes(item.company))) score += 2;
+        if (jobName && item.jobName && (item.jobName.includes(jobName) || jobName.includes(item.jobName))) score += 1;
+        return { item, score };
+      }).filter((entry) => entry.score > 0);
+
+      if (!scored.length) return null;
+      scored.sort((a, b) => b.score - a.score);
+
+      if (scored.length > 1 && scored[1].score === scored[0].score) {
+        logDebugEvent('inbox_conversation_ambiguous', {
+          jobKey: record.jobKey,
+          score: scored[0].score,
+          candidates: scored.filter((entry) => entry.score === scored[0].score)
+            .slice(0, 4)
+            .map((entry) => ({ name: entry.item.name, company: entry.item.company })),
+        }, 'warn');
+        return null;
+      }
+
+      return scored[0].item;
+    },
+
+    // 会话多时 BOSS 只渲染可视区域：找不到就把列表往下滚，触发下一批渲染再找。
+    async locateConversation(record) {
+      let target = this.findConversation(record);
+      for (let attempt = 0; attempt < 3 && !target; attempt += 1) {
+        const items = this.getConversations();
+        if (!items.length) break;
+        const last = items[items.length - 1].node;
+        // 用 scrollIntoView 而不是改 scrollTop：滚动容器由 BOSS 决定，改错了就完全不动。
+        last.scrollIntoView({ block: 'end' });
+        await sleep(800);
+        if (this.getConversations().length <= items.length) break;
+        target = this.findConversation(record);
+      }
+      return target;
+    },
+
+    // 点开会话；BOSS 消息页是 SPA，切会话不会刷新页面。
+    async openConversation(item) {
+      const clickTarget = item.node.querySelector('.figure') || item.node;
+      clickElement(clickTarget);
+      await waitForChatReady();
+      // 给聊天记录一点渲染时间，避免把上一个会话的图片算到当前会话头上。
+      await sleep(700);
+    },
+
+    // 把记录还原成最小可用岗位对象：图片去重键只用 jobKey，追加语句插值只用 jobName/company。
+    buildJob(record) {
+      return {
+        id: record.id,
+        jobKey: record.jobKey,
+        jobName: record.jobName,
+        company: record.company,
+        bossName: record.bossName,
+        salary: record.salary,
+        city: record.city,
+      };
+    },
+
+    async processRecord(record) {
+      const jobKey = normalizeText(record.jobKey) || normalizeText(`${record.jobName}|${record.company}`);
+
+      // 本地已经有发送记录：直接跳过，保证重复启动不会二次发图。
+      if (isResumeImageJobSent(RunState.load() || {}, jobKey)) {
+        logDebugEvent('inbox_skip_sent', { jobKey, job: summarizeJobForDebug(record) });
+        // 已经发过就顺手把队列状态收干净，下次启动不用再判断一遍。
+        await this.markDone(record, '此前已发送，跳过');
+        return 'skipped';
+      }
+
+      const target = await this.locateConversation(record);
+      if (!target) {
+        // 会话还没出现在列表里（可能被折叠 / 需要滚动）：跳过并留痕，不猜着发。
+        logDebugEvent('inbox_conversation_missing', {
+          jobKey,
+          jobName: record.jobName,
+          company: record.company,
+          bossName: record.bossName,
+        }, 'warn');
+        UI.setStatus(`消息列表里没找到 ${record.bossName || record.company || '该岗位'} 的会话，已跳过`, 'warn');
+        return 'skipped';
+      }
+
+      await this.openConversation(target);
+      if (runtime.stopRequested) return 'skipped';
+
+      const job = this.buildJob(record);
+
+      // 勾了「发送我设置的招呼语」时，平台那条自动招呼之后补一条自己的常用语，位置在图片之前。
+      await this.sendGreetingTextIfNeeded(job);
+
+      const result = await ResumeImageService.sendAfterGreeting(job);
+      if (result && result.sent) {
+        await this.markDone(record, result.followUpSent ? '图片和追加语句已发' : '图片已发');
+        return 'sent';
+      }
+
+      // 发送报错：会话里已经有图就当发过了（绝不重复发），否则撤销占位，下次启动还能重试。
+      if (result && result.error) {
+        if (getConversationImageList().length > 0) {
+          await this.markDone(record, `发送结果未确认但会话里已有图片，按已发处理（${result.error}）`);
+          return 'skipped';
+        }
+        releaseResumeImageJobClaim(jobKey);
+        logDebugEvent('inbox_send_failed_retryable', { jobKey, message: result.error }, 'warn');
+      }
+
+      return 'skipped';
+    },
+
+    // 平台已经自动发过招呼，这里补的是用户自己配置的常用语，所以不做 platformGreeting 判断。
+    async sendGreetingTextIfNeeded(job) {
+      if (!config.sendGreetingText) return;
+      try {
+        const resolved = await GreetingService.resolveGreetingText(job);
+        const text = normalizeMessageText(resolved && resolved.text);
+        if (!text) return;
+        const beforeSend = await sendChatTextByEnter(text);
+        await waitForMessageSent(text, beforeSend);
+      } catch (error) {
+        // 招呼语失败不阻塞图片：图片才是这个岗位的核心交付物。
+        logDebugEvent('inbox_greeting_text_failed', {
+          job: summarizeJobForDebug(job),
+          message: error && error.message || String(error),
+        }, 'warn');
+      }
+    },
+
+    async markDone(record, message) {
+      try {
+        await Database.saveJobRecord(this.buildJob(record), {
+          status: 'sent',
+          sentAt: nowIso(),
+          messageType: 'imageOnly',
+          messagePreview: message,
+          pageUrl: location.href,
+        });
+        await UI.refreshGreetedList();
+      } catch (error) {
+        console.warn('[ZhipinAuto] 消息页补发写记录失败', error);
+      }
+    },
+  };
+
   // 自动化状态机：list -> chat -> returning -> list。
   // list：遍历岗位卡片并点击沟通；chat：在聊天页发送问候；returning：发送后回到岗位列表。
   // BOSS 的沟通按钮会触发页面跳转，状态必须写入 localStorage，脚本重载后才能继续。
@@ -4689,9 +4974,9 @@
         return;
       }
 
-      // 只沟通模式下，消息页的批量补发还没接上：先明确提示，别让它在聊天页空等岗位卡片超时。
+      // 只沟通模式下，消息页点「开始」= 批量补发图片和追加语句。
       if (config.listOnlyMode && isChatPage()) {
-        this.fatal('这是消息页：请回到岗位列表页点「开始」沟通岗位，消息页补发功能将在下一版接上');
+        InboxService.run();
         return;
       }
 
@@ -8064,6 +8349,15 @@
       resumeImageSentKeys: sentKeys,
     });
     return { ok: true };
+  }
+
+  // 撤销某个岗位的图片发送占位：只在“确认没发出去”时调用，否则会造成重复发图。
+  // 场景：消息页补发时聊天框还没准备好、file input 找不到，报错后必须放回去，下次启动才能重试。
+  function releaseResumeImageJobClaim(jobKey) {
+    const runState = RunState.load() || {};
+    const sentKeys = (Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [])
+      .filter((key) => key !== jobKey);
+    RunState.patch({ resumeImageSentKeys: sentKeys });
   }
 
   // 构造“需要人工处理”的暂停错误，区别于真正脚本异常。
