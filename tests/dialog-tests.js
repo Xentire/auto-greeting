@@ -430,11 +430,17 @@
     // 21. 图片发送台账：跨「重新开始一轮」仍然记得发过。
     // 旧实现把已发送 key 存在 RunState 里，而 RunState 每次点「开始」都会整体重写，等于清空记忆，
     // 于是消息页监听会把之前发过的岗位再发一遍——这就是重复发图的根源。
-    const dupKey = 'job_test_duplicate_guard';
-    api.resumeImageReset(dupKey);
-    const firstClaim = api.resumeImageClaim(dupKey);
+    const dupJob = {
+      id: 'job_dup_guard_1',
+      jobKey: 'id:enc_dup_guard_1',
+      encryptJobId: 'enc_dup_guard_1',
+      jobName: 'Java后端开发',
+      company: '武汉星野科技',
+    };
+    api.resumeImageReset(dupJob);
+    const firstClaim = api.resumeImageClaim(dupJob);
     assert('首次发图能抢到发送权', firstClaim && firstClaim.ok === true, JSON.stringify(firstClaim));
-    const secondClaim = api.resumeImageClaim(dupKey);
+    const secondClaim = api.resumeImageClaim(dupJob);
     assert(
       '台账命中时拒绝重复发送',
       secondClaim && secondClaim.ok === false && secondClaim.reason === 'duplicate',
@@ -445,17 +451,44 @@
     try {
       localStorage.setItem('__zhipin_auto_greeting_run_state__', JSON.stringify({ active: true, resumeImageSentKeys: [] }));
     } catch (_) {}
-    const afterRestartClaim = api.resumeImageClaim(dupKey);
+    const afterRestartClaim = api.resumeImageClaim(dupJob);
     assert(
       '重新开始一轮后仍记得该岗位已发过',
       afterRestartClaim && afterRestartClaim.ok === false && afterRestartClaim.reason === 'duplicate',
       JSON.stringify(afterRestartClaim),
     );
-    assert('台账查询接口能查到已发送', api.resumeImageSent(dupKey) === true, String(api.resumeImageSent(dupKey)));
-    api.resumeImageReset(dupKey);
+    assert('台账查询接口能查到已发送', api.resumeImageSent(dupJob) === true, String(api.resumeImageSent(dupJob)));
 
-    // 22. 队列记录的键必须和发送时算的键一致：记录缺 jobKey 时统一回退到记录 id，
-    // 否则“检查用岗位名|公司、发送用 id”会永远判不出已发过。
+    // 23. 关键回归：同一个岗位换一套标识也必须认出来。
+    // 昨天列表页拿不到加密 ID 时 jobKey 是 loose:岗位名|公司、记录 id 也是另一个哈希；
+    // 今天补到详情接口后变成 id:enc_xxx。用单一 key 判重就是这里漏的，于是昨天的岗位今天又发一张。
+    const sameJobOtherShape = {
+      id: 'job_dup_guard_9',
+      jobKey: 'loose:Java后端开发|武汉星野科技',
+      jobName: 'Java后端开发',
+      company: '武汉星野科技',
+    };
+    const crossShapeClaim = api.resumeImageClaim(sameJobOtherShape);
+    assert(
+      '同一岗位换了 key/id 仍判为已发过',
+      crossShapeClaim && crossShapeClaim.ok === false && crossShapeClaim.reason === 'duplicate',
+      JSON.stringify(crossShapeClaim),
+    );
+
+    // 反过来：不同岗位（公司不同）不能被误判成同一个。
+    const differentJob = {
+      id: 'job_other_company',
+      jobKey: 'id:enc_other_company',
+      encryptJobId: 'enc_other_company',
+      jobName: 'Java后端开发',
+      company: '云栖网络',
+    };
+    const differentClaim = api.resumeImageClaim(differentJob);
+    assert('不同公司的同名岗位不会被误判', differentClaim && differentClaim.ok === true, JSON.stringify(differentClaim));
+    api.resumeImageReset(differentJob);
+    api.resumeImageReset(dupJob);
+
+    // 24. 队列记录的键必须和发送时算的键同源：记录缺 jobKey 时统一回退到记录 id。
     const recordWithoutJobKey = { id: 'job_abc123', jobName: 'Java后端开发', company: '某某科技' };
     const recordKey = api.inboxRecordJobKey(recordWithoutJobKey);
     const builtJob = api.inboxBuildJob(recordWithoutJobKey);
@@ -464,7 +497,7 @@
       recordKey === api.resumeImageJobKey(builtJob),
       `${recordKey} vs ${api.resumeImageJobKey(builtJob)}`,
     );
-    assert('缺 jobKey 时回退到记录 id', recordKey === 'job_abc123', recordKey);
+    assert('缺 jobKey 时回退到记录 id', recordKey === 'rid:job_abc123', recordKey);
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }

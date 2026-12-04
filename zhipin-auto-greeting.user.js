@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.4.8
+// @version      0.4.9
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.4.8',
+    version: '0.4.9',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -4512,9 +4512,10 @@
     async sendAfterGreeting(job) {
       if (!config.resumeImageEnabled) return null;
 
-      // 同一岗位只允许发一次图片：进程内单飞锁 + 存储锁双保险。
+      // 同一岗位只允许发一次图片：进程内单飞锁 + 台账多面判重双保险。
       // 列表页跳转、聊天页恢复、另一个标签页都可能调用到这里，任一处命中就跳过。
-      const jobKey = getResumeImageJobKey(job);
+      const identityKeys = getResumeImageIdentityKeys(job);
+      const jobKey = identityKeys[0] || 'unknown';
       if (runtime.resumeImageSendingKey === jobKey) return { skipped: 'sending' };
 
       // 先确认有图再抢锁：没有图片属于配置问题，不该占用该岗位的发送额度。
@@ -4525,7 +4526,7 @@
         return { skipped: 'missing' };
       }
 
-      const claim = claimResumeImageJob(jobKey);
+      const claim = claimResumeImageJob(job);
       if (!claim.ok) {
         UI.renderResumeImageResult(true, '本岗位已发过简历图片，跳过重复发送');
         logDebugEvent('resume_image_skip', {
@@ -4791,6 +4792,8 @@
     // 找不到会话的累计次数（按 jobKey）。BOSS 的新会话要过一会儿才排进消息列表，
     // 重试几次仍然没有才提示用户刷新，避免第一轮就吓人。
     missingCounts: new Map(),
+    // 本批次各跳过原因的计数，用于批次结束时汇总成一句人话。
+    lastSkipReasons: {},
 
     // options.records：调用方已经筛好的一批记录（监听模式用），不传就自己读队列。
     // options.fromWatcher：监听模式，结束时不动 RunState（那是招聘页那边的运行状态）。
@@ -4847,6 +4850,8 @@
 
         let sentCount = 0;
         let skippedCount = 0;
+        const skipReasons = { missingConversation: 0, duplicate: 0, failed: 0, sending: 0 };
+        this.lastSkipReasons = skipReasons;
 
         for (let index = 0; index < queue.length; index += 1) {
           if (runtime.stopRequested || epoch !== runtime.runEpoch) break;
@@ -4864,12 +4869,27 @@
 
         if (runtime.stopRequested || epoch !== runtime.runEpoch) return;
 
-        UI.setStatus(`补发完成：已发 ${sentCount} 个，跳过 ${skippedCount} 个`, sentCount ? 'ok' : 'warn');
-        logDebugEvent('inbox_run_done', { sentCount, skippedCount, fromWatcher: Boolean(opts.fromWatcher) });
+        // 把“为什么没发”说清楚：用户看到「有几个还没发」时，能直接分辨是会话没匹配上、
+        // 还是此前已经发过、还是发送失败，不用去翻调试日志。
+        const reasonParts = [];
+        if (skipReasons.missingConversation) reasonParts.push(`${skipReasons.missingConversation} 个还没匹配到会话（会继续重试）`);
+        if (skipReasons.duplicate) reasonParts.push(`${skipReasons.duplicate} 个此前已发过`);
+        if (skipReasons.failed) reasonParts.push(`${skipReasons.failed} 个发送失败`);
+        if (skipReasons.sending) reasonParts.push(`${skipReasons.sending} 个正在其它标签页发送`);
+        UI.setStatus(
+          `补发完成：已发 ${sentCount} 个，跳过 ${skippedCount} 个${reasonParts.length ? `（${reasonParts.join('，')}）` : ''}`,
+          sentCount ? 'ok' : 'warn',
+        );
+        logDebugEvent('inbox_run_done', {
+          sentCount,
+          skippedCount,
+          skipReasons,
+          fromWatcher: Boolean(opts.fromWatcher),
+        });
         // 这里不写 RunState：RunState 是两个标签页共用的，补发流程本身从不把 active 置 true，
         // 所以没有任何需要“收尾”的运行状态；反之写 stop 会把招聘页正在跑的那一轮一起掐死。
         this.finish();
-        return { sentCount, skippedCount };
+        return { sentCount, skippedCount, skipReasons };
       } catch (error) {
         console.warn('[ZhipinAuto] 消息页补发失败', error);
         logDebugEvent('inbox_run_error', { message: error && error.message || String(error) }, 'warn');
@@ -4898,9 +4918,15 @@
         let added = 0;
         (Array.isArray(records) ? records : []).forEach((record) => {
           if (!record || record.status !== 'sent') return;
-          const key = getInboxRecordJobKey(record);
-          if (!key || key === 'unknown' || ResumeImageSentStore.has(key)) return;
-          ResumeImageSentStore.add(key, Date.parse(record.sentAt || record.updatedAt || '') || 0);
+          const keys = getResumeImageIdentityKeys({
+            id: record.id,
+            jobKey: record.jobKey,
+            encryptJobId: record.encryptJobId,
+            jobName: record.jobName,
+            company: record.company,
+          });
+          if (!keys.length || ResumeImageSentStore.hasAny(keys)) return;
+          ResumeImageSentStore.addAll(keys, Date.parse(record.sentAt || record.updatedAt || '') || 0);
           added += 1;
         });
         if (added) logDebugEvent('resume_ledger_seeded', { added });
@@ -4912,10 +4938,14 @@
       }
     },
 
-    // 队列：最近窗口内“已沟通、待补发”的记录，按沟通时间升序（先补最早的）。
+    // 队列：状态为「已沟通、待补发」的记录，按沟通时间升序（先补最早的）。
+    // 注意窗口下限：这里捞的是**欠着没发**的记录，不是“最近聊过的人”。以前严格按
+    // inboxWindowMinutes（默认 120 分钟）过滤，招聘页连着跑两小时以上，早期那批就会被静默滤掉，
+    // 表现就是“今天沟通的几个一直没发”。所以窗口至少给 12 小时。
     async loadQueue() {
       const records = await Database.getAll('jobRecords');
-      const windowMs = Math.max(1, Number(config.inboxWindowMinutes) || 120) * 60000;
+      const windowMinutes = Math.max(720, Number(config.inboxWindowMinutes) || 0);
+      const windowMs = windowMinutes * 60000;
       const now = Date.now();
 
       return (Array.isArray(records) ? records : [])
@@ -5059,12 +5089,14 @@
       await sleep(700);
     },
 
-    // 把记录还原成最小可用岗位对象：图片去重键只用 jobKey，追加语句插值只用 jobName/company。
-    // jobKey 必须和 processRecord 的判定键一致，缺 jobKey 时用记录 id 兜底，不能让两边各算一套。
+    // 把记录还原成最小可用岗位对象：图片判重用多面标识，追加语句插值只用 jobName/company。
     buildJob(record) {
       return {
         id: record.id,
-        jobKey: getInboxRecordJobKey(record),
+        // 不要用 id 冒充 jobKey：两者在多面标识里是不同的面（rid: / key:），
+        // 混用会让主键和队列记录算出的主键不一致，日志和发送锁都对不上。
+        jobKey: record.jobKey || '',
+        encryptJobId: record.encryptJobId || '',
         jobName: record.jobName,
         company: record.company,
         bossName: record.bossName,
@@ -5073,15 +5105,29 @@
       };
     },
 
+    // 记录一次跳过原因：批次结束时汇总成一句人话，用户不用翻日志就知道“为什么还没发”。
+    countSkip(reason) {
+      const stats = this.lastSkipReasons;
+      if (!stats || !reason) return;
+      if (stats[reason] === undefined) stats[reason] = 0;
+      stats[reason] += 1;
+    },
+
     async processRecord(record, options) {
       const opts = options || {};
+      const job = this.buildJob(record);
       const jobKey = getInboxRecordJobKey(record);
 
       // 台账里已有发送记录：直接跳过，保证跨轮次/重复启动不会二次发图。
-      if (isResumeImageJobSent(jobKey)) {
-        logDebugEvent('inbox_skip_sent', { jobKey, job: summarizeJobForDebug(record) });
+      if (isResumeImageJobSent(job)) {
+        logDebugEvent('inbox_skip_sent', {
+          jobKey,
+          identityKeys: getResumeImageIdentityKeys(job),
+          job: summarizeJobForDebug(record),
+        });
         // 已经发过就顺手把队列状态收干净，下次启动不用再判断一遍。
         await this.markDone(record, '此前已发送，跳过');
+        this.countSkip('duplicate');
         return 'skipped';
       }
 
@@ -5107,6 +5153,7 @@
             'warn',
           );
         }
+        this.countSkip('missingConversation');
         return 'skipped';
       }
       this.missingCounts.delete(jobKey);
@@ -5125,7 +5172,7 @@
         }, 'warn');
       }
 
-      const job = this.buildJob(record);
+      const identityKeys = getResumeImageIdentityKeys(job);
 
       // 勾了「发送我设置的招呼语」时，平台那条自动招呼之后补一条自己的常用语，位置在图片之前。
       await this.sendGreetingTextIfNeeded(job);
@@ -5140,8 +5187,15 @@
       // 或者记录后来又被重写过）。这里必须把状态改成 sent，否则每条轮询都会再捞出来，
       // 一旦台账因为换轮次/清缓存丢了，就会真的重发一张图。
       if (result && result.skipped === 'duplicate') {
-        logDebugEvent('inbox_skip_duplicate_claim', { jobKey, job: summarizeJobForDebug(record) });
+        logDebugEvent('inbox_skip_duplicate_claim', { jobKey, identityKeys, job: summarizeJobForDebug(record) });
         await this.markDone(record, '台账已记录发送，收尾跳过');
+        this.countSkip('duplicate');
+        return 'skipped';
+      }
+
+      // 别的标签页正在发这张图：不动队列，下一轮再判断。
+      if (result && result.skipped === 'sending') {
+        this.countSkip('sending');
         return 'skipped';
       }
 
@@ -5151,8 +5205,9 @@
           await this.markDone(record, `发送结果未确认但会话里已有图片，按已发处理（${result.error}）`);
           return 'skipped';
         }
-        releaseResumeImageJobClaim(jobKey);
+        releaseResumeImageJobClaim(job);
         logDebugEvent('inbox_send_failed_retryable', { jobKey, message: result.error }, 'warn');
+        this.countSkip('failed');
       }
 
       return 'skipped';
@@ -5297,8 +5352,9 @@
         const result = await InboxService.run({ records: ready, fromWatcher: true });
         if (!this.started) return;
         if (result && typeof result.sentCount === 'number') {
+          const pending = Math.max(0, queue.length - result.sentCount);
           UI.setStatus(
-            `监听中：本轮已发 ${result.sentCount} 个，跳过 ${result.skippedCount} 个`,
+            `监听中：本轮已发 ${result.sentCount} 个${pending > 0 ? `，还有 ${pending} 个待补发` : ''}`,
             result.sentCount ? 'ok' : 'info',
           );
         }
@@ -8906,11 +8962,11 @@
     return `${(size / 1024 / 1024).toFixed(1)}MB`;
   }
 
-  // 简历图片发送台账：jobKey -> 发送时间戳。
+  // 简历图片发送台账：多面标识 -> 发送时间戳。
   // 为什么不放 RunState：RunState 是「这一轮运行」的状态，招聘页每次点「开始」都会整体重写，
   // 里面那份 resumeImageSentKeys 会被清空，于是新起一轮就忘了哪些岗位已经发过图 —— 重复发图的根源。
   // 台账单独存，跨轮次、跨标签页、跨脚本升级都保留；旧版本的 RunState.resumeImageSentKeys 仍作为兼容源读取。
-  const RESUME_SENT_LIMIT = 1000;
+  const RESUME_SENT_LIMIT = 2000;
   const ResumeImageSentStore = {
     load() {
       try {
@@ -8929,39 +8985,45 @@
       } catch (_) {}
     },
 
-    has(jobKey) {
-      const key = normalizeText(jobKey);
-      if (!key) return false;
-      if (this.load()[key]) return true;
+    // 命中任意一个标识就算发过。
+    hasAny(keys) {
+      const list = (Array.isArray(keys) ? keys : [keys]).map(normalizeText).filter(Boolean);
+      if (!list.length) return false;
+      const map = this.load();
+      if (list.some((key) => map[key])) return true;
       // 兼容 v0.4.7 及更早：那时只写 RunState.resumeImageSentKeys。
       const runState = RunState.load() || {};
       const legacy = Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [];
-      return legacy.includes(key);
+      return list.some((key) => legacy.includes(key));
     },
 
     // sentAt 可选：回填历史记录时用原始发送时间，按时间淘汰时不会把新记录挤掉。
-    add(jobKey, sentAt) {
-      const key = normalizeText(jobKey);
-      if (!key) return;
+    addAll(keys, sentAt) {
+      const list = (Array.isArray(keys) ? keys : [keys]).map(normalizeText).filter(Boolean);
+      if (!list.length) return;
       const map = this.load();
       const at = Number(sentAt);
-      map[key] = at > 0 ? at : Date.now();
-      const keys = Object.keys(map);
+      list.forEach((key) => { map[key] = at > 0 ? at : Date.now(); });
+      const all = Object.keys(map);
       // 超量后按时间淘汰最旧的，避免 localStorage 无限膨胀。
-      if (keys.length > RESUME_SENT_LIMIT) {
-        keys.sort((a, b) => Number(map[a] || 0) - Number(map[b] || 0))
-          .slice(0, keys.length - RESUME_SENT_LIMIT)
+      if (all.length > RESUME_SENT_LIMIT) {
+        all.sort((a, b) => Number(map[a] || 0) - Number(map[b] || 0))
+          .slice(0, all.length - RESUME_SENT_LIMIT)
           .forEach((item) => { delete map[item]; });
       }
       this.save(map);
     },
 
-    remove(jobKey) {
-      const key = normalizeText(jobKey);
+    removeAll(keys) {
+      const list = (Array.isArray(keys) ? keys : [keys]).map(normalizeText).filter(Boolean);
       const map = this.load();
-      if (!map[key]) return;
-      delete map[key];
-      this.save(map);
+      let changed = false;
+      list.forEach((key) => {
+        if (!map[key]) return;
+        delete map[key];
+        changed = true;
+      });
+      if (changed) this.save(map);
     },
 
     size() {
@@ -8969,45 +9031,72 @@
     },
   };
 
-  // 简历图片去重键：优先用稳定岗位标识；只有完全拿不到 ID 时才退回“岗位名+公司”。
-  // 列表页流程和聊天页恢复流程拿到的岗位对象字段不完全一致，必须保证同一个岗位算出同一个 key。
-  function getResumeImageJobKey(job) {
-    const stableKey = [job && job.jobKey, job && job.id]
-      .map((value) => normalizeText(value))
-      .find(Boolean);
-    if (stableKey) return stableKey;
+  // 岗位的「多面标识」：同一岗位在列表页流程、聊天页恢复、消息页补发里字段并不一致，
+  // 用单一 key 判重一定会漏：
+  //   - 拿不到加密 ID 时 jobKey 会退化成 dom:/loose:/signature:，跨会话不一样；
+  //   - 昨天存的是 loose:岗位名|公司，今天补到详情接口后变成 id:xxx，同一个岗位会被当成两个；
+  //   - 消息页补发传的是精简对象，可能连 jobKey 都没有。
+  // 所以一次发送同时记多个面（加密 ID / jobKey / 记录 id / 岗位名+公司），命中任意一个就算发过。
+  // 「岗位名+公司」这一面是最稳的跨流程标识：同公司同名岗位实际就是同一个岗位。
+  function getResumeImageIdentityKeys(job) {
+    const keys = [];
+    const push = (prefix, value) => {
+      const text = normalizeText(value);
+      if (!text || text === 'unknown') return;
+      const key = `${prefix}:${text}`;
+      if (!keys.includes(key)) keys.push(key);
+    };
+    const rawJob = job && job.rawJob || {};
+    const rawDetail = job && job.rawDetail || {};
+    const rawJobInfo = rawDetail.jobInfo || {};
 
-    return normalizeText([job && job.jobName, job && job.company].filter(Boolean).join('|')) || 'unknown';
+    push('id', job && (job.encryptJobId || rawJob.encryptJobId || rawJobInfo.encryptJobId));
+    push('key', job && job.jobKey);
+    push('rid', job && job.id);
+    const signature = makeLooseSignature(job && job.jobName, job && job.company);
+    // 只有岗位名和公司都在才算可靠：缺公司时 "岗位名|" 会把不同公司的同名岗位算成一个。
+    if (normalizeText(job && job.jobName) && normalizeText(job && job.company) && isMeaningfulCompositeKey(signature)) {
+      push('sig', signature);
+    }
+    return keys;
   }
 
-  // 队列记录的图片去重键：必须和 getResumeImageJobKey 用同一套顺序（jobKey -> id -> 名称组合），
-  // 否则“写入时用 record.id、检查时用 岗位名|公司”会永远判不出已发过。
+  // 主键：用于发送锁、日志和旧字段兼容，取第一个可用的面。
+  function getResumeImageJobKey(job) {
+    const keys = getResumeImageIdentityKeys(job);
+    return keys[0] || 'unknown';
+  }
+
+  // 队列记录的图片去重键：必须和发送时算的键同源（同一套多面标识）。
   function getInboxRecordJobKey(record) {
     return getResumeImageJobKey({
       jobKey: record && record.jobKey,
       id: record && record.id,
       jobName: record && record.jobName,
       company: record && record.company,
+      encryptJobId: record && record.encryptJobId,
     });
   }
 
   // 该岗位是否已经发过简历图片（台账 + 旧版 RunState 兼容读取）。
-  function isResumeImageJobSent(jobKey) {
-    return ResumeImageSentStore.has(jobKey);
+  function isResumeImageJobSent(job) {
+    return ResumeImageSentStore.hasAny(getResumeImageIdentityKeys(job));
   }
 
   // 抢占某个岗位的图片发送权：抢到才允许上传，抢不到说明别处已经发过或在发。
   // 先落台账再上传——图片是一次性动作，页面中途跳转/刷新也不能再发第二遍。
-  function claimResumeImageJob(jobKey) {
-    if (ResumeImageSentStore.has(jobKey)) return { ok: false, reason: 'duplicate' };
+  function claimResumeImageJob(job) {
+    const keys = getResumeImageIdentityKeys(job);
+    if (ResumeImageSentStore.hasAny(keys)) return { ok: false, reason: 'duplicate', keys };
 
+    const jobKey = keys[0] || 'unknown';
     const runState = RunState.load() || {};
     const sendingAt = Number(runState.resumeImageSendingAt || 0);
-    const sameJobSending = runState.resumeImageSendingKey === jobKey;
+    const sameJobSending = normalizeText(runState.resumeImageSendingKey) === jobKey;
     // 锁超过 2 分钟视为上次页面异常退出留下的残留，允许重新抢占。
-    if (sameJobSending && Date.now() - sendingAt < 120000) return { ok: false, reason: 'sending' };
+    if (sameJobSending && Date.now() - sendingAt < 120000) return { ok: false, reason: 'sending', keys };
 
-    ResumeImageSentStore.add(jobKey);
+    ResumeImageSentStore.addAll(keys);
     const sentKeys = (Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [])
       .filter((key) => key !== jobKey)
       .concat(jobKey)
@@ -9019,18 +9108,21 @@
     });
     logDebugEvent('resume_image_claim', {
       jobKey,
+      keys,
       ledgerSize: ResumeImageSentStore.size(),
     });
-    return { ok: true };
+    return { ok: true, keys, jobKey };
   }
 
   // 撤销某个岗位的图片发送占位：只在“确认没发出去”时调用，否则会造成重复发图。
   // 场景：消息页补发时聊天框还没准备好、file input 找不到，报错后必须放回去，下次启动才能重试。
-  function releaseResumeImageJobClaim(jobKey) {
-    ResumeImageSentStore.remove(jobKey);
+  function releaseResumeImageJobClaim(job) {
+    const keys = getResumeImageIdentityKeys(job);
+    ResumeImageSentStore.removeAll(keys);
     const runState = RunState.load() || {};
+    const keySet = keys.concat(normalizeText(runState.resumeImageSendingKey)).filter(Boolean);
     const sentKeys = (Array.isArray(runState.resumeImageSentKeys) ? runState.resumeImageSentKeys : [])
-      .filter((key) => key !== jobKey);
+      .filter((key) => !keySet.includes(key));
     RunState.patch({ resumeImageSentKeys: sentKeys });
   }
 
@@ -12662,21 +12754,25 @@
           inJobList: isChatButtonInJobList(found),
         };
       },
-      // 图片发送台账用例：验证跨轮次幂等，以及“队列记录键”与“发送键”算的是同一个值。
-      resumeImageClaim(jobKey) {
-        return claimResumeImageJob(jobKey);
+      // 图片发送台账用例：验证跨轮次幂等，以及“换一套标识仍认得出是同一个岗位”。
+      resumeImageClaim(job) {
+        const claim = claimResumeImageJob(job || {});
+        return { ok: claim.ok, reason: claim.reason || '', keys: claim.keys || [] };
       },
-      resumeImageSent(jobKey) {
-        return isResumeImageJobSent(jobKey);
+      resumeImageSent(job) {
+        return isResumeImageJobSent(job || {});
       },
-      resumeImageReset(jobKey) {
-        releaseResumeImageJobClaim(jobKey);
+      resumeImageReset(job) {
+        releaseResumeImageJobClaim(job || {});
       },
       inboxRecordJobKey(record) {
         return getInboxRecordJobKey(record || {});
       },
       resumeImageJobKey(job) {
         return getResumeImageJobKey(job || {});
+      },
+      resumeImageIdentityKeys(job) {
+        return getResumeImageIdentityKeys(job || {});
       },
       inboxBuildJob(record) {
         const job = InboxService.buildJob(record || {});
