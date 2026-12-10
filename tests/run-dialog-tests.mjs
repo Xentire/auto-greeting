@@ -42,7 +42,12 @@ function buildPageHtml(userscript, testScript) {
     window.__ZHIPIN_AUTO_GREETING_TEST_HOOK__ = true;
     window.__dialogTestErrors = [];
     window.addEventListener('error', function (event) {
-      window.__dialogTestErrors.push(String(event.message || event.error || 'unknown'));
+      var message = String(event.message || event.error || 'unknown');
+      window.__dialogTestErrors.push(message);
+      // 脚本在设置结果前就崩掉时，把错误写进 title，避免只看到 RUNNING。
+      if (document.title === 'RUNNING') {
+        document.title = 'ERROR:' + message;
+      }
     });
   </script>
 </head>
@@ -50,6 +55,11 @@ function buildPageHtml(userscript, testScript) {
   <div id="test-stage"></div>
   <script>${userscript}</script>
   <script>${testScript}</script>
+  <script>
+    if (document.title === 'RUNNING') {
+      document.title = 'ERROR:测试脚本没有执行到最后一行';
+    }
+  </script>
   <pre id="test-output"></pre>
 </body>
 </html>`;

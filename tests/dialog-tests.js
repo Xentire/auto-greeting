@@ -498,6 +498,112 @@
       `${recordKey} vs ${api.resumeImageJobKey(builtJob)}`,
     );
     assert('缺 jobKey 时回退到记录 id', recordKey === 'rid:job_abc123', recordKey);
+
+    // 25. 关键词筛选：排除词只看岗位名，不能误伤 JD 里提到“算法”的正常后端岗。
+    const backendJob = {
+      jobName: 'Java后端开发',
+      postDescription: '负责后端服务开发，要求熟悉常用算法与数据结构，掌握 Java、Spring。',
+      salary: '15-25K',
+    };
+    const excluded = api.evalJobFilter(
+      { jobName: '大模型算法工程师', postDescription: '熟悉 Java，负责推理部署。', salary: '30-50K' },
+      { jobKeywordExcludeText: '大模型，算法，推理，部署', jobKeywordFilterText: 'Java', jobKeywordScope: 'all' },
+    );
+    assert('排除词命中岗位名就跳过', excluded.ok === false && excluded.type === 'keyword_exclude', JSON.stringify(excluded));
+
+    const notExcluded = api.evalJobFilter(backendJob, {
+      jobKeywordExcludeText: '大模型，算法，推理，部署',
+      jobKeywordFilterText: 'Java',
+      jobKeywordScope: 'all',
+    });
+    assert('JD 提到算法不误伤后端岗', notExcluded.ok === true, JSON.stringify(notExcluded));
+
+    // 26. JD 没抓到以前会直接放行，等于关键词失效；现在要按岗位名判定。
+    const noJdMiss = api.evalJobFilter(
+      { jobName: '机器学习工程师', postDescription: '', salary: '20-40K' },
+      { jobKeywordExcludeText: '', jobKeywordFilterText: 'Java，后端', jobKeywordScope: 'all' },
+    );
+    assert('JD 缺失时岗位名不命中就跳过', noJdMiss.ok === false && noJdMiss.type === 'keyword', JSON.stringify(noJdMiss));
+
+    const noJdHit = api.evalJobFilter(
+      { jobName: 'Java开发工程师', postDescription: '', salary: '15-25K' },
+      { jobKeywordExcludeText: '', jobKeywordFilterText: 'Java', jobKeywordScope: 'all' },
+    );
+    assert('JD 缺失时岗位名命中仍可投', noJdHit.ok === true, JSON.stringify(noJdHit));
+
+    // 27. 「不扫 JD」模式：JD 里写了 Java 但岗位名不对口，也要跳过。
+    const jdOnlyHit = api.evalJobFilter(
+      { jobName: '算法工程师', postDescription: '要求熟悉 Java 与 Python。', salary: '25-45K' },
+      { jobKeywordExcludeText: '', jobKeywordFilterText: 'Java', jobKeywordScope: 'all' },
+    );
+    assert('默认模式 JD 命中关键词可投（宽松）', jdOnlyHit.ok === true, JSON.stringify(jdOnlyHit));
+    const titleOnlyMiss = api.evalJobFilter(
+      { jobName: '算法工程师', postDescription: '要求熟悉 Java 与 Python。', salary: '25-45K' },
+      { jobKeywordExcludeText: '', jobKeywordFilterText: 'Java', jobKeywordScope: 'title' },
+    );
+    assert('只看岗位名时 JD 命中也不算', titleOnlyMiss.ok === false, JSON.stringify(titleOnlyMiss));
+
+    // 28. 排除词也要看技能标签：岗位名泛化成「AI研发工程师」，方向其实全写在技能里。
+    const skillExcluded = api.evalJobFilter(
+      { jobName: 'AI研发工程师', showSkills: ['大模型', 'RAG'], postDescription: '', salary: '30-50K' },
+      { jobKeywordExcludeText: '大模型，算法，推理，部署', jobKeywordFilterText: 'AI', jobKeywordScope: 'title' },
+    );
+    assert(
+      '排除词命中技能标签也跳过',
+      skillExcluded.ok === false && skillExcluded.type === 'keyword_exclude',
+      JSON.stringify(skillExcluded),
+    );
+
+    // 29. 老配置升级后，缺省的关键词范围必须是严格的 title，不能退回扫 JD 的老行为。
+    const configDefaults = api.normalizeConfigForTest({});
+    assert('缺省关键词范围是只看岗位名', configDefaults.jobKeywordScope === 'title', configDefaults.jobKeywordScope);
+    const explicitAll = api.normalizeConfigForTest({ jobKeywordScope: 'all' });
+    assert('显式选择宽松模式会被保留', explicitAll.jobKeywordScope === 'all', explicitAll.jobKeywordScope);
+
+    // 30. 会话判重只认追加语句。招呼语在图片之前发，拿它当判据会把本轮刚发的一句当成历史记录，
+    //     结果就是“招呼语发了、图片永远发不出去”。
+    const followUpJob = { jobName: 'Java后端开发', company: '星野科技' };
+    const greetingOnly = api.conversationHandledReason(
+      followUpJob,
+      '您好，我对贵公司的Java后端开发岗位很感兴趣，方便聊聊吗？',
+      { resumeImageFollowUpText: '简历已经发给您了，期待您的回复，谢谢！', sendGreetingText: true },
+    );
+    assert('刚发出的招呼语不会挡住发图', greetingOnly === '', greetingOnly);
+
+    const alreadySentText = api.conversationHandledReason(
+      followUpJob,
+      '您好 HR 您好 简历已经发给您了，期待您的回复，谢谢！',
+      { resumeImageFollowUpText: '简历已经发给您了，期待您的回复，谢谢！' },
+    );
+    assert('会话里已有追加语句时判为已发', alreadySentText === 'followUpText', alreadySentText);
+
+    const tooShortText = api.conversationHandledReason(
+      followUpJob,
+      '好的 谢谢',
+      { resumeImageFollowUpText: '谢谢' },
+    );
+    assert('过短的追加语句不参与判重', tooShortText === '', tooShortText);
+
+    // 31. 公司简称/全称差异不能再骗过图片台账。
+    const ledgerFullJob = {
+      id: 'job_full_name',
+      jobName: 'Java后端开发',
+      company: '武汉星野科技有限公司',
+    };
+    const ledgerShortJob = {
+      id: 'job_short_name',
+      jobName: 'Java后端开发',
+      company: '星野科技',
+    };
+    api.resumeImageReset(ledgerFullJob);
+    assert('全称公司首次可发', api.resumeImageClaim(ledgerFullJob).ok === true, 'full');
+    const shortClaim = api.resumeImageClaim(ledgerShortJob);
+    assert(
+      '公司简称与全称视为同一岗位',
+      shortClaim.ok === false && shortClaim.reason === 'duplicate',
+      JSON.stringify(shortClaim),
+    );
+    api.resumeImageReset(ledgerFullJob);
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.4.9
+// @version      0.5.0
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.4.9',
+    version: '0.5.0',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -181,6 +181,13 @@
     jobFilterScaleValues: [],
     jobKeywordFilterText: '',
     jobKeywordMatchMode: 'any',
+    // 排除词：岗位名或技能标签命中任意一个就跳过。
+    // 正向关键词是「命中就投」，某个跑偏方向的 JD 里只要出现一个词（比如算法岗写了“熟悉 Java”）
+    // 就会被投出去；排除词是「命中就不投」，才是控制方向的那把闸。
+    // 之所以不扫 JD：JD 里一句「熟悉常用算法」会把正常的后端岗全部误杀。
+    jobKeywordExcludeText: '',
+    // 关键词匹配范围：title = 只看岗位名 + 技能标签（默认，最稳）；all = 连 JD 一起扫（宽松，容易误投）。
+    jobKeywordScope: 'title',
     // 公司过滤和数据维护选项。
     companyFilterMode: 'partial',
     companyFilterValue: '',
@@ -433,6 +440,9 @@
     next.jobFilterScaleValues = normalizeJobFilterSelection(next.jobFilterScaleValues, JOB_FILTER_SCALE_OPTIONS);
     next.jobKeywordFilterText = normalizeText(next.jobKeywordFilterText);
     next.jobKeywordMatchMode = next.jobKeywordMatchMode === 'all' ? 'all' : 'any';
+    next.jobKeywordExcludeText = normalizeText(next.jobKeywordExcludeText);
+    // 缺字段（老配置）按最稳的 title 处理：宁可少投，也不能靠 JD 里一个词就把算法岗投出去。
+    next.jobKeywordScope = next.jobKeywordScope === 'all' ? 'all' : 'title';
     next.randomBreakChance = Math.max(0, Math.min(100, Number(next.randomBreakChance) || 0));
     next.randomBreakMin = Math.max(1, Number(next.randomBreakMin) || DEFAULT_CONFIG.randomBreakMin);
     next.randomBreakMax = Math.max(next.randomBreakMin, Number(next.randomBreakMax) || DEFAULT_CONFIG.randomBreakMax);
@@ -3001,6 +3011,17 @@
               <option value="all">必须命中全部关键词</option>
             </select>
             <p class="za-hint">多个关键词用中文或英文逗号分隔；留空则不按关键词过滤。</p>
+
+            <label class="za-label">排除关键词（岗位名或技能标签命中就不投）</label>
+            <input data-field="jobKeywordExcludeText" type="text" autocomplete="off" spellcheck="false" placeholder="例如：大模型，算法，推理，部署，NLP，计算机视觉">
+            <p class="za-hint">只看岗位名称和技能标签，不扫 JD——JD 里一句「熟悉常用算法」会把正常后端岗误杀。用来挡住「JD 里顺便写了 Java，但方向是算法/大模型」的岗位。</p>
+
+            <label class="za-label">关键词匹配范围</label>
+            <select data-field="jobKeywordScope" title="关键词匹配范围">
+              <option value="title">只看岗位名 + 技能标签（推荐，不扫 JD）</option>
+              <option value="all">岗位名 + 技能标签 + JD（宽松，容易误投）</option>
+            </select>
+            <p class="za-hint">推荐「只看岗位名 + 技能标签」：JD 里出现关键词不算命中，避免算法岗 JD 里写了一句 Java 就被投出去。选宽松模式请务必配好上面的排除词。</p>
           </section>
 
           <section class="za-section" data-feature-section="companyFilter">
@@ -4509,7 +4530,8 @@
     },
 
     // 打招呼后的统一入口：发图片 -> 发追加文本，失败返回错误对象而不是抛出。
-    async sendAfterGreeting(job) {
+    async sendAfterGreeting(job, options) {
+      const opts = options || {};
       if (!config.resumeImageEnabled) return null;
 
       // 同一岗位只允许发一次图片：进程内单飞锁 + 台账多面判重双保险。
@@ -4539,7 +4561,7 @@
 
       runtime.resumeImageSendingKey = jobKey;
       try {
-        const beforeImages = await this.sendImageMessage(asset);
+        const beforeImages = await this.sendImageMessage(asset, job, opts);
         const followUpSent = await this.sendFollowUpText(job);
 
         // 图片确认后再对比一次总数：>1 说明这张图被发了两次，写进调试日志便于定位。
@@ -4564,6 +4586,12 @@
         );
         return { sent: true, followUpSent, imageCount };
       } catch (error) {
+        // 会话级判重命中：这不是失败，是“这个会话本来就发过”。
+        // 台账里的占位要保留，交给调用方按已发送收尾，绝不能撤销后再发一次。
+        if (error && error.zhipinAlreadySent) {
+          UI.renderResumeImageResult(true, '这个会话里已经有我们发过的内容，跳过重复发送');
+          return { skipped: 'conversation_sent', reason: error.alreadySentReason || '' };
+        }
         // 平台硬限制需要暂停脚本，其余失败（例如对方未回复不可发图）交给外层继续跑。
         if (error && error.zhipinAutoPause) throw error;
         const message = error && error.message || String(error);
@@ -4582,8 +4610,32 @@
 
     // 把 dataURL 还原成 File，写入聊天页隐藏的 file input，并等待聊天记录出现新图片。
     // 返回发送前的图片快照，供调用方事后核对本次到底新增了几张图。
-    async sendImageMessage(asset) {
+    async sendImageMessage(asset, job, options) {
+      const opts = options || {};
       await waitForChatReady();
+
+      // 上传前最后一道闸：会话里已经有我们的追加语句，或者已经有一张同尺寸的简历图，
+      // 就说明这个会话早就发过简历了。台账漏记（key 漂移、清缓存、换浏览器）时靠这里兜住。
+      // prechecked：调用方刚在发招呼语之前查过一次（顺序见 InboxService.processRecord），
+      // 这里再查一遍纯属浪费几秒，而且招呼语刚发出去会污染文本判据，所以直接放行。
+      if (!opts.prechecked) {
+        const handledReason = getConversationHandledReason(job);
+        if (handledReason) {
+          logDebugEvent('resume_image_skip_conversation', {
+            reason: handledReason,
+            job: summarizeJobForDebug(job),
+          }, 'warn');
+          throw createAlreadySentError(handledReason);
+        }
+        if (await conversationHasOurResumeImage()) {
+          logDebugEvent('resume_image_skip_conversation', {
+            reason: 'sameSizeImage',
+            job: summarizeJobForDebug(job),
+          }, 'warn');
+          throw createAlreadySentError('sameSizeImage');
+        }
+      }
+
       const fileInput = await waitForChatImageFileInput();
       const file = dataUrlToFile(asset.dataUrl, asset.name, asset.type);
       // 给聊天记录一点渲染时间，避免历史图片还在加载时被误判为“本次新发送”。
@@ -4624,7 +4676,7 @@
     async sendToCurrentChat() {
       const asset = await this.loadAsset();
       if (!asset || !asset.dataUrl) throw new Error('还没有选择简历图片');
-      await this.sendImageMessage(asset);
+      await this.sendImageMessage(asset, null);
       return this.sendFollowUpText(null);
     },
   };
@@ -5174,10 +5226,31 @@
 
       const identityKeys = getResumeImageIdentityKeys(job);
 
+      // 招呼语之前先看会话：会话里已经有我们发过的追加语句、或已经有一张同尺寸简历图，
+      // 说明这个岗位整包流程早就走完了。必须挡在招呼语**前面**，否则台账漏记时会出现
+      // “招呼语又发一遍、图片被拦下”的半截重复——比不发图还伤账号。
+      const conversationText = getCurrentConversationText();
+      const conversationReason = getConversationHandledReason(job, conversationText);
+      if (conversationReason || await conversationHasOurResumeImage()) {
+        const reason = conversationReason || 'sameSizeImage';
+        logDebugEvent('inbox_conversation_already_sent', {
+          jobKey,
+          reason,
+          job: summarizeJobForDebug(record),
+        }, 'warn');
+        await this.markDone(record, `会话里已有我们发过的内容（${reason}），按已发处理`);
+        this.countSkip('duplicate');
+        return 'skipped';
+      }
+
       // 勾了「发送我设置的招呼语」时，平台那条自动招呼之后补一条自己的常用语，位置在图片之前。
       await this.sendGreetingTextIfNeeded(job);
 
-      const result = await ResumeImageService.sendAfterGreeting(job);
+      // prechecked：上面刚查过会话，图片阶段不用再查一次（也避免把刚发的招呼语当历史记录）。
+      // 聊天记录没读出来（页面还没渲染）时不算查过，让图片阶段在 waitForChatReady 之后再查一遍。
+      const result = await ResumeImageService.sendAfterGreeting(job, {
+        prechecked: Boolean(normalizeText(conversationText)),
+      });
       if (result && result.sent) {
         await this.markDone(record, result.followUpSent ? '图片和追加语句已发' : '图片已发');
         return 'sent';
@@ -5196,6 +5269,18 @@
       // 别的标签页正在发这张图：不动队列，下一轮再判断。
       if (result && result.skipped === 'sending') {
         this.countSkip('sending');
+        return 'skipped';
+      }
+
+      // 会话里已经有我们发过的内容：按已发送收尾，避免队列反复捞出来再试一次。
+      if (result && result.skipped === 'conversation_sent') {
+        logDebugEvent('inbox_conversation_already_sent', {
+          jobKey,
+          reason: result.reason || '',
+          job: summarizeJobForDebug(record),
+        }, 'warn');
+        await this.markDone(record, `会话里已有我们发过的内容（${result.reason || '会话判重'}），按已发处理`);
+        this.countSkip('duplicate');
         return 'skipped';
       }
 
@@ -8962,6 +9047,80 @@
     return `${(size / 1024 / 1024).toFixed(1)}MB`;
   }
 
+  // 把文本压成“只留有效字符”的形式再比：BOSS 渲染时可能插入空格/换行，标点也可能不同。
+  function compactForMatch(text) {
+    return String(text || '').replace(/[\s\u3000]+/g, '').toLowerCase();
+  }
+
+  // 会话级判重：台账是我们自己记的，会因 key 漂移、清缓存、换浏览器而漏记；
+  // 但聊天记录不会骗人。会话里已经出现我们配置的追加语句（它在图片之后发），
+  // 就说明这个岗位的流程早就走完了，绝不能再发第二张简历图。
+  //
+  // 只认「追加语句」，不认招呼语：消息页补发的顺序是 招呼语 -> 图片 -> 追加语句，
+  // 拿招呼语当判据会把**本轮刚发出去的那句**当成历史记录，直接把图片跳过 —— 图片永远发不出去。
+  // 追加语句一定在图片之后，只要它在，图必然已经发过，作为判据既准又不会自伤。
+  function getConversationHandledReason(job, textOverride) {
+    const conversationText = compactForMatch(textOverride != null ? textOverride : getCurrentConversationText());
+    if (!conversationText) return '';
+
+    const followUp = compactForMatch(normalizeMessageText(interpolateText(config.resumeImageFollowUpText || '', job || {})));
+    // 太短的文本容易误命中（比如“您好”），要求至少 8 个字符。
+    if (followUp.length >= 8 && conversationText.includes(followUp)) return 'followUpText';
+
+    return '';
+  }
+
+  // 读图片原始尺寸；跨域图片只读 naturalWidth/Height 不需要 canvas，不会被安全策略挡。
+  function loadImageNaturalSize(url, timeoutMs) {
+    return new Promise((resolve) => {
+      if (!url) {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      const image = new Image();
+      image.onload = () => finish({
+        width: Number(image.naturalWidth || image.width || 0),
+        height: Number(image.naturalHeight || image.height || 0),
+      });
+      image.onerror = () => finish(null);
+      setTimeout(() => finish(null), Math.max(600, Number(timeoutMs) || 1500));
+      image.src = url;
+    });
+  }
+
+  // 第二道会话级判据：会话里已经有一张和本地简历图尺寸完全一致的图片。
+  // 追加语句为空时只能靠这个兜底；正常情况优先用文本判据（更准）。
+  async function conversationHasOurResumeImage() {
+    let asset = runtime.resumeImageAsset;
+    if (!asset || !asset.dataUrl) asset = await ResumeImageService.loadAsset();
+    if (!asset || !asset.dataUrl) return false;
+
+    const ours = await loadImageNaturalSize(asset.dataUrl, 1500);
+    if (!ours || !ours.width || !ours.height) return false;
+
+    // 只看最后几张：早期图片跟这次发送无关。
+    const urls = getConversationImageList().slice(-4);
+    for (const url of urls) {
+      const size = await loadImageNaturalSize(url, 1200);
+      if (size && Math.abs(size.width - ours.width) <= 2 && Math.abs(size.height - ours.height) <= 2) return true;
+    }
+    return false;
+  }
+
+  // 会话里已经有我们发过的内容：用特殊错误中断上传，由 sendAfterGreeting 转成“已发送”。
+  function createAlreadySentError(reason) {
+    const error = new Error('会话里已经有我们发过的内容，跳过重复发送');
+    error.zhipinAlreadySent = true;
+    error.alreadySentReason = reason || '';
+    return error;
+  }
+
   // 简历图片发送台账：多面标识 -> 发送时间戳。
   // 为什么不放 RunState：RunState 是「这一轮运行」的状态，招聘页每次点「开始」都会整体重写，
   // 里面那份 resumeImageSentKeys 会被清空，于是新起一轮就忘了哪些岗位已经发过图 —— 重复发图的根源。
@@ -9053,10 +9212,15 @@
     push('id', job && (job.encryptJobId || rawJob.encryptJobId || rawJobInfo.encryptJobId));
     push('key', job && job.jobKey);
     push('rid', job && job.id);
-    const signature = makeLooseSignature(job && job.jobName, job && job.company);
-    // 只有岗位名和公司都在才算可靠：缺公司时 "岗位名|" 会把不同公司的同名岗位算成一个。
-    if (normalizeText(job && job.jobName) && normalizeText(job && job.company) && isMeaningfulCompositeKey(signature)) {
-      push('sig', signature);
+    const jobTitle = normalizeText(job && job.jobName);
+    const company = normalizeText(job && job.company);
+    if (jobTitle && company) {
+      push('sig', makeLooseSignature(jobTitle, company));
+      // 再记一个归一化面：公司简称/全称、岗位名带括号后缀都会让原始文本对不上。
+      // 归一化后同一条岗位在昨天的记录和今天的记录里就能对上。
+      const companyCore = normalizeCompanyCore(company);
+      const titleCore = jobTitle.replace(/[（(].*?[)）]/g, '').trim() || jobTitle;
+      if (companyCore && titleCore) push('sigcore', `${titleCore}|${companyCore}`);
     }
     return keys;
   }
@@ -10890,6 +11054,14 @@
     ].filter(Boolean).join('\n').toLowerCase();
   }
 
+  // 只取“岗位名 + 技能标签”：JD 里常顺带写一堆技术栈，容易被跑偏方向蹭到关键词。
+  function getJobTitleSearchText(job) {
+    return [
+      job && job.jobName,
+      ...(Array.isArray(job && job.showSkills) ? job.showSkills : []),
+    ].filter(Boolean).join('\n').toLowerCase();
+  }
+
   // 关键词判定：any 命中任一即可，all 必须全部命中。
   function jobKeywordMatches(text, keywords, mode) {
     const source = String(text || '').toLowerCase();
@@ -10934,16 +11106,44 @@
       return { ok: false, type: 'scale', message: `公司规模 ${job.companyScale} 不在可接受范围` };
     }
 
+    // 排除词先判，而且不受 includeKeywords 影响：列表预筛选阶段也要能砍掉跑偏方向的岗位。
+    // 只看**岗位名 + 技能标签**，不扫 JD——JD 里一句「熟悉常用算法」会把正常的后端岗全误杀。
+    // 技能标签必须算进来：岗位名写得很泛（「AI研发工程师」），方向其实全写在技能里（大模型/RAG）。
+    const excludeKeywords = parseJobKeywordList(config.jobKeywordExcludeText);
+    if (excludeKeywords.length) {
+      const excludeText = getJobTitleSearchText(job);
+      if (excludeText) {
+        const excludeHit = excludeKeywords.find((keyword) => excludeText.includes(String(keyword).toLowerCase()));
+        if (excludeHit) {
+          return { ok: false, type: 'keyword_exclude', message: `岗位名/技能命中排除词「${excludeHit}」` };
+        }
+      }
+    }
+
     if (settings.includeKeywords !== false) {
       const keywords = parseJobKeywordList(config.jobKeywordFilterText);
       if (keywords.length) {
-        const text = getJobKeywordSearchText(job);
+        const scope = config.jobKeywordScope === 'all' ? 'all' : 'title';
+        const titleText = getJobTitleSearchText(job);
+        const text = scope === 'title' ? titleText : getJobKeywordSearchText(job);
         if (!jobKeywordMatches(text, keywords, config.jobKeywordMatchMode)) {
-          // JD 没抓到时不按关键词淘汰，避免详情接口偶发失败导致大量岗位被误杀。
-          if (!normalizeText(job && job.postDescription)) {
-            return { ok: true, keywordUnknown: true };
+          // 以前 JD 没抓到就直接放行，等于关键词形同虚设，方向不对的岗位照样投。
+          // 现在：JD 缺失时用岗位名 + 技能判定，只有这两项也完全为空才放行。
+          if (scope === 'all' && !normalizeText(job && job.postDescription)) {
+            if (!titleText) return { ok: true, keywordUnknown: true };
+            return {
+              ok: false,
+              type: 'keyword',
+              message: `岗位名/技能未命中关键词（JD 未抓到，按岗位名判定）：${keywords.join('，')}`,
+            };
           }
-          return { ok: false, type: 'keyword', message: `未命中关键词：${keywords.join('，')}` };
+          return {
+            ok: false,
+            type: 'keyword',
+            message: scope === 'title'
+              ? `岗位名/技能未命中关键词（已设置为不扫 JD）：${keywords.join('，')}`
+              : `未命中关键词：${keywords.join('，')}`,
+          };
         }
       }
     }
@@ -12774,9 +12974,47 @@
       resumeImageIdentityKeys(job) {
         return getResumeImageIdentityKeys(job || {});
       },
+      // 岗位筛选用例：临时改几个配置字段跑一次判定，返回纯对象。
+      evalJobFilter(job, overrides) {
+        const backup = {};
+        Object.keys(overrides || {}).forEach((key) => {
+          backup[key] = config[key];
+          config[key] = overrides[key];
+        });
+        try {
+          const decision = evaluateJobConditionFilters(job || {}, {});
+          return { ok: Boolean(decision.ok), type: decision.type || '', message: decision.message || '' };
+        } finally {
+          Object.keys(backup).forEach((key) => { config[key] = backup[key]; });
+        }
+      },
       inboxBuildJob(record) {
         const job = InboxService.buildJob(record || {});
         return { id: job.id, jobKey: job.jobKey, jobName: job.jobName, company: job.company };
+      },
+      // 会话级判重用例：直接喂一段“聊天记录文本”，不用真的去点开会话。
+      conversationHandledReason(job, text, overrides) {
+        const backup = {};
+        Object.keys(overrides || {}).forEach((key) => {
+          backup[key] = config[key];
+          config[key] = overrides[key];
+        });
+        try {
+          return getConversationHandledReason(job || {}, text || '');
+        } finally {
+          Object.keys(backup).forEach((key) => { config[key] = backup[key]; });
+        }
+      },
+      // 老配置升级用例：确认缺省字段补出来的值符合预期（尤其是 jobKeywordScope 默认严格）。
+      normalizeConfigForTest(raw) {
+        const next = normalizeConfig(raw || {});
+        return {
+          jobKeywordScope: next.jobKeywordScope,
+          jobKeywordExcludeText: next.jobKeywordExcludeText,
+          jobKeywordFilterText: next.jobKeywordFilterText,
+          resumeImageEnabled: next.resumeImageEnabled,
+          listOnlyMode: next.listOnlyMode,
+        };
       },
       resetDialogThrottle() {
         runtime.lastBossDialogDismissAt = 0;
