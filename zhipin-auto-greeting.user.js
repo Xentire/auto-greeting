@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.6.0
+// @version      0.6.1
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.6.0',
+    version: '0.6.1',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -324,6 +324,9 @@
   // 脚本点击的“防新标签页”窗口：BOSS 的「沟通/继续沟通」可能是 target="_blank" 链接，
   // 一旦聊天页在新标签页打开，原标签页和聊天标签页会各自跑一份补图流程，同一个岗位就会发两张图片。
   const SCRIPT_CLICK_GUARD_MS = 4000;
+  // 点「沟通」前的瞄准停顿区间（毫秒），随机取值，用来打散点与点之间的固定节奏。
+  const AIM_DELAY_MIN_MS = 80;
+  const AIM_DELAY_MAX_MS = 350;
   const nativeWindowOpen = typeof pageWindow.open === 'function' ? pageWindow.open : null;
 
   let config = loadConfig();
@@ -6310,6 +6313,8 @@
     // 图片和追加语句不在这里发，岗位记为待补发，由消息页按时间顺序补。
     async communicateListOnly(job, chatButton, cardDomInfo, cursorIndex, scanKey, buttonText) {
       // 不允许多开标签页：这条路径必须在当前页完成，且不能离开列表。
+      // 点下去之前先补 80~350ms 的瞄准停顿，让「发现按钮 → 点击」的间隔不是一个常数。
+      await humanAimDelay();
       clickElement(chatButton);
       // 点过沟通就标记一下：外层循环据此套用面板设置的最小/最大间隔（含长休息），
       // 否则只沟通模式会退化成 250~900ms 的短抖动，看起来就是"点得特别快"。
@@ -6681,6 +6686,7 @@
 
       if (config.workerTabMode) {
         // 新标签页模式：让 BOSS 按原生行为新开聊天标签页，列表页保持不动。
+        await humanAimDelay();
         clickElement(chatButton, { allowNewTab: true });
         logDebugEvent('chat_button_clicked_new_tab', {
           cursorIndex,
@@ -6709,6 +6715,7 @@
         });
         logDebugEvent('worker_tab_fallback', { workerToken, job: summarizeJobForDebug(job) }, 'warn');
       } else {
+        await humanAimDelay();
         clickElement(chatButton);
         logDebugEvent('chat_button_clicked', {
           cursorIndex,
@@ -7341,6 +7348,7 @@
         chatOpenRetryCount: attempt,
       });
 
+      await humanAimDelay();
       clickElement(chatButton);
       logDebugEvent('chat_open_retry_clicked', {
         attempt,
@@ -11243,6 +11251,37 @@
     } catch (_) {}
   }
 
+  // 在元素框内随机取一个落点：默认落在宽高的 30%~70% 之间，且离边缘至少 4px。
+  // 以前每次都点在正中心、同一个像素上，是自动化最容易被统计出来的固定特征；
+  // 这里保证落点始终在元素内部，所以不会点到旁边的岗位卡或按钮上去。
+  function pickClickPoint(rect) {
+    const width = Math.max(0, Number(rect && rect.width) || 0);
+    const height = Math.max(0, Number(rect && rect.height) || 0);
+    const offsetX = Math.min(Math.max(width * (0.3 + Math.random() * 0.4), 4), Math.max(width - 4, 4));
+    const offsetY = Math.min(Math.max(height * (0.3 + Math.random() * 0.4), 4), Math.max(height - 4, 4));
+    return { x: rect.left + offsetX, y: rect.top + offsetY };
+  }
+
+  // 点击前补一段鼠标移动轨迹：真人不会凭空出现「鼠标已经在按钮上」的 mouseover。
+  // 整段同步派发，不引入任何 await，调用方的时序和返回值都保持不变。
+  function dispatchMouseTrail(target, mouseInit, clientX, clientY) {
+    const trail = [
+      { x: clientX + (Math.random() - 0.5) * 40, y: clientY + (Math.random() - 0.5) * 28 },
+      { x: clientX + (Math.random() - 0.5) * 10, y: clientY + (Math.random() - 0.5) * 8 },
+    ];
+    trail.forEach((point) => {
+      const moveInit = Object.assign({}, mouseInit, {
+        clientX: point.x,
+        clientY: point.y,
+        screenX: point.x,
+        screenY: point.y,
+        buttons: 0,
+      });
+      dispatchPointer(target, 'pointermove', moveInit);
+      target.dispatchEvent(new MouseEvent('mousemove', moveInit));
+    });
+  }
+
   // 模拟用户点击，按真实坐标派发 pointer/mouse/click 事件。
   // options.allowNewTab = true 时不改写链接 target，让页面按原生行为打开新标签页（工作标签页模式用）。
   function clickElement(element, options) {
@@ -11250,9 +11289,13 @@
 
     const allowNewTab = Boolean(options && options.allowNewTab);
     const rect = element.getBoundingClientRect();
-    const clientX = rect.left + Math.min(Math.max(rect.width / 2, 4), Math.max(rect.width - 4, 4));
-    const clientY = rect.top + Math.min(Math.max(rect.height / 2, 4), Math.max(rect.height - 4, 4));
-    const target = document.elementFromPoint(clientX, clientY) || element;
+    const point = pickClickPoint(rect);
+    const clientX = point.x;
+    const clientY = point.y;
+    // 落点必须命中的是本元素或它的后代。随机落点万一被浮层、吸顶栏或别的卡片盖住，
+    // elementFromPoint 会返回那个覆盖物；这时退回元素本身，绝不能把点击派发给别的东西。
+    const hit = document.elementFromPoint(clientX, clientY);
+    const target = hit && (hit === element || element.contains(hit)) ? hit : element;
     const mouseInit = {
       bubbles: true,
       cancelable: true,
@@ -11271,6 +11314,7 @@
     markScriptClickWindow({ allowNewTab });
     const restoreLinkTargets = allowNewTab ? null : neutralizeChatLinkTargets();
     try {
+      dispatchMouseTrail(target, mouseInit, clientX, clientY);
       dispatchPointer(target, 'pointerover', mouseInit);
       target.dispatchEvent(new MouseEvent('mouseover', mouseInit));
       dispatchPointer(target, 'pointerdown', mouseInit);
@@ -12352,6 +12396,15 @@
       await sleep(Math.min(500, Math.max(50, deadline - Date.now())));
     }
     return !runtime.stopRequested;
+  }
+
+  // 点「沟通」前补一段「瞄准」停顿：真人从看到按钮到按下去有 80~350ms 的迟滞，
+  // 而脚本原来是上一帧刚拿到按钮就立刻点，点与点之间的间隔是同一个数。
+  // 这里只在动作层加抖动，服务端能看到的请求节奏才有变化；点击本身仍然是同步的。
+  // 用 sleepRespectingStop 实现，等待期间点「停止」能立刻中断。
+  async function humanAimDelay() {
+    const ms = AIM_DELAY_MIN_MS + Math.round(Math.random() * (AIM_DELAY_MAX_MS - AIM_DELAY_MIN_MS));
+    return sleepRespectingStop(ms);
   }
 
   // 带状态栏刷新的一秒倒计时等待，用于自动沟通间隔提示。
@@ -13556,6 +13609,13 @@
       },
       riskPaceSample(overrides) {
         return this.withConfigOverride(overrides, () => samplePaceSeconds());
+      },
+      // 点击落点用例：验证随机落点始终在元素框内，且不再是固定的正中心。
+      clickPickPoint(rect) {
+        return pickClickPoint(rect || {});
+      },
+      clickAimDelayRange() {
+        return { min: AIM_DELAY_MIN_MS, max: AIM_DELAY_MAX_MS };
       },
       // 统一的"临时改配置跑一次"包装，避免每个用例都抄一遍备份/恢复。
       // 参数名故意不叫 run：静态检查会把裸调用同名标识符当成漏写 this.。

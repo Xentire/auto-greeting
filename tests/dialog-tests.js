@@ -674,6 +674,36 @@
       if (!(seconds >= 4 && seconds <= 8)) customInRange = false;
     }
     assert('自定义节奏沿用最小/最大间隔', customInRange, '4~8');
+
+    // 37. 点击落点：始终落在元素框内、离边缘至少 4px、且不再是固定正中心。
+    const clickRect = { left: 100, top: 50, width: 120, height: 40 };
+    let pointInBox = true;
+    let centerHits = 0;
+    const seenPoints = new Set();
+    for (let i = 0; i < 200; i += 1) {
+      const point = api.clickPickPoint(clickRect);
+      if (!(point.x >= 104 && point.x <= 216 && point.y >= 54 && point.y <= 86)) pointInBox = false;
+      const key = `${Math.round(point.x)},${Math.round(point.y)}`;
+      if (key === '160,70') centerHits += 1;
+      seenPoints.add(key);
+    }
+    assert('随机落点始终在元素框内', pointInBox, 'left 104~216 / top 54~86');
+    assert('随机落点不是固定正中心', seenPoints.size > 10, `${seenPoints.size} 个不同落点`);
+    assert('正中心不再被每次都命中', centerHits < 5, `200 次里命中中心 ${centerHits} 次`);
+
+    // 小元素（图标按钮）也不能把落点甩到框外。
+    const tinyPoint = api.clickPickPoint({ left: 10, top: 10, width: 8, height: 8 });
+    assert(
+      '小元素落点不越界',
+      tinyPoint.x >= 10 && tinyPoint.x <= 18 && tinyPoint.y >= 10 && tinyPoint.y <= 18,
+      `${tinyPoint.x},${tinyPoint.y}`,
+    );
+
+    // 38. 瞄准停顿区间：有下限、有上限、且区间足够宽，能打散固定节奏。
+    const aimRange = api.clickAimDelayRange();
+    assert('瞄准停顿有正的下限', aimRange.min > 0, String(aimRange.min));
+    assert('瞄准停顿区间有效', aimRange.max > aimRange.min, `${aimRange.min}~${aimRange.max}`);
+    assert('瞄准停顿区间宽度不小于 200ms', aimRange.max - aimRange.min >= 200, String(aimRange.max - aimRange.min));
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }
