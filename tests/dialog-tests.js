@@ -604,6 +604,76 @@
       JSON.stringify(shortClaim),
     );
     api.resumeImageReset(ledgerFullJob);
+
+    // ===== 风控节奏（v0.6.0）=====
+
+    // 32. 单次/每日上限：只看"沟通成功"计数，达到就停。
+    const sessionHit = api.riskEvaluateLimit({ sentCount: 40, sessionLimit: 40, dailyCount: 40, dailyLimit: 100 });
+    assert('单次上限到达就停', sessionHit && sessionHit.kind === 'session', JSON.stringify(sessionHit));
+
+    const dailyHit = api.riskEvaluateLimit({ sentCount: 5, sessionLimit: 40, dailyCount: 100, dailyLimit: 100 });
+    assert(
+      '每日上限优先判定',
+      dailyHit && dailyHit.kind === 'daily',
+      JSON.stringify(dailyHit),
+    );
+
+    const underLimit = api.riskEvaluateLimit({ sentCount: 39, sessionLimit: 40, dailyCount: 99, dailyLimit: 100 });
+    assert('没到上限继续跑', underLimit === null, JSON.stringify(underLimit));
+
+    const noLimit = api.riskEvaluateLimit({ sentCount: 999, sessionLimit: 0, dailyCount: 999, dailyLimit: 0 });
+    assert('上限设 0 等于不限', noLimit === null, JSON.stringify(noLimit));
+
+    // 33. 发图延迟：同一条记录每次算出同一个值（轮询不会重抽），且落在区间内。
+    const delayRecord = { id: 'job_delay_1', jobKey: 'key_delay_1', greetedAt: '2026-12-11T10:00:00.000Z' };
+    const delayOverrides = { imageDelayMinSeconds: 120, imageDelayMaxSeconds: 900 };
+    const delayA = api.riskImageDelaySeconds(delayRecord, delayOverrides);
+    const delayB = api.riskImageDelaySeconds(delayRecord, delayOverrides);
+    assert('同一条记录的发图延迟稳定', delayA === delayB, `${delayA} vs ${delayB}`);
+    assert('发图延迟落在配置区间内', delayA >= 120 && delayA <= 900, String(delayA));
+
+    const otherDelay = api.riskImageDelaySeconds(
+      { id: 'job_delay_2', jobKey: 'key_delay_2', greetedAt: '2026-12-11T10:00:00.000Z' },
+      delayOverrides,
+    );
+    assert('不同岗位的发图延迟不同', otherDelay !== delayA, `${delayA} vs ${otherDelay}`);
+
+    const noDelay = api.riskImageDelaySeconds(delayRecord, { imageDelayMinSeconds: 0, imageDelayMaxSeconds: 0 });
+    assert('延迟区间为 0 时不等待', noDelay === 0, String(noDelay));
+
+    // 34. 轮询抖动与空转退避。
+    let pollInRange = true;
+    for (let i = 0; i < 40; i += 1) {
+      const seconds = api.riskPollInterval(20, 0, { pollJitterPercent: 60, pollIdleBackoff: 4 });
+      if (!(seconds >= 8 && seconds <= 32)) pollInRange = false;
+    }
+    assert('轮询间隔落在 ±60% 抖动区间', pollInRange, '20±60%');
+
+    const idlePoll = api.riskPollInterval(20, 10, { pollJitterPercent: 60, pollIdleBackoff: 4 });
+    assert('连续空转后轮询放慢', idlePoll > 20 * 1.5, String(idlePoll));
+
+    // 35. 熔断文案：只认风控/验证页面的强信号。
+    assert('识别"请完成安全验证"', api.riskMatchText('请完成安全验证后继续访问') !== '', 'hit');
+    assert('识别"操作过于频繁"', api.riskMatchText('操作过于频繁，请稍后再试') !== '', 'hit');
+    assert('普通岗位描述不误判', api.riskMatchText('岗位职责：负责后端服务开发，要求熟悉 Java') === '', 'miss');
+
+    // 36. 沟通间隔：human 走长尾且不越界，custom 退回旧的均匀随机。
+    let paceInRange = true;
+    let paceHasLongTail = false;
+    for (let i = 0; i < 200; i += 1) {
+      const seconds = api.riskPaceSample({ paceProfile: 'human', paceMedianSeconds: 25, delayMin: 4, delayMax: 8 });
+      if (!(seconds >= 4 && seconds <= 150)) paceInRange = false;
+      if (seconds > 40) paceHasLongTail = true;
+    }
+    assert('拟人节奏不越界', paceInRange, '4~150');
+    assert('拟人节奏存在长尾', paceHasLongTail, '>40s');
+
+    let customInRange = true;
+    for (let i = 0; i < 60; i += 1) {
+      const seconds = api.riskPaceSample({ paceProfile: 'custom', delayMin: 4, delayMax: 8 });
+      if (!(seconds >= 4 && seconds <= 8)) customInRange = false;
+    }
+    assert('自定义节奏沿用最小/最大间隔', customInRange, '4~8');
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }

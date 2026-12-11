@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.5.0
+// @version      0.6.0
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.5.0',
+    version: '0.6.0',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -61,6 +61,12 @@
     resumeSentKey: '__zhipin_auto_greeting_resume_sent__',
     // 最近一次停止/暂停的现场（原因、时间、标签页、阶段）。排查「跑着跑着停了」全靠它。
     lastStopKey: '__zhipin_auto_greeting_last_stop__',
+    // 风控节奏（v0.6.0）：按天累计的沟通/补发次数，跨标签页共享、跨版本保留、跨日期自动清零。
+    dailyStatsKey: '__zhipin_auto_greeting_daily_stats__',
+    // 消息页"本轮"已补发数量：只有用户主动点「开始」才清零，达到单次上限后必须手动再开。
+    inboxSessionKey: '__zhipin_auto_greeting_inbox_session__',
+    // 风控熔断：命中验证码/异常提示后写入冷却截止时间，冷却期内不允许启动。
+    riskGuardKey: '__zhipin_auto_greeting_risk_guard__',
     debugEnabledKey: '__zhipin_auto_greeting_debug_enabled__',
     debugEventsKey: '__zhipin_auto_greeting_debug_events__',
     maxDebugEvents: 300,
@@ -94,6 +100,7 @@
   const FEATURE_BLOCK_DEFINITIONS = [
     { id: 'greeting', title: '打招呼配置', defaultEnabled: true, readonly: true },
     { id: 'strategy', title: '运行策略', defaultEnabled: true, readonly: true },
+    { id: 'riskPace', title: '风控节奏', defaultEnabled: true },
     { id: 'jobFilter', title: '岗位条件筛选', defaultEnabled: true },
     { id: 'companyFilter', title: '公司筛选', defaultEnabled: true },
     { id: 'companyBlacklist', title: '公司黑名单', defaultEnabled: true },
@@ -173,6 +180,30 @@
     waitTimeout: 5,
     chatOpenRetries: 2,
     maxCount: 0,
+    // ===== 风控节奏（v0.6.0 新增，只做加法：全部 0 或关闭时行为与 v0.5.0 完全一致）=====
+    // 单次上限：本轮"沟通成功"达到这个数就停，要手动再点「开始」才继续。不符合条件的岗位不计入。
+    sessionGreetLimit: 40,
+    // 每日上限：当天"沟通成功"总数（按本地日期，跨标签页共享，第二天自动清零）。
+    dailyGreetLimit: 100,
+    // 消息页单次上限：一次「开始」之后最多补发多少个简历，到顶就停，要手动再开。
+    sessionImageLimit: 40,
+    // 消息页每日上限。
+    dailyImageLimit: 100,
+    // 沟通后多久才允许补发图片：每条记录在这段区间里按自己的哈希稳定取一个值（不会每次轮询重抽）。
+    imageDelayMinSeconds: 120,
+    imageDelayMaxSeconds: 900,
+    // 消息页同一批里两条之间的间隔。
+    inboxRecordGapMinSeconds: 40,
+    inboxRecordGapMaxSeconds: 180,
+    // 沟通间隔风格：human = 对数正态长尾（默认，中位数 paceMedianSeconds）；custom = 只用 delayMin/delayMax。
+    paceProfile: 'human',
+    paceMedianSeconds: 25,
+    // 兜底轮询的随机抖动比例（0~90），以及空队列时的退避倍数上限。
+    pollJitterPercent: 60,
+    pollIdleBackoff: 4,
+    // 风控熔断：检测到验证码/异常提示就停，并冷却一段时间。
+    riskGuardEnabled: true,
+    riskCooldownMinutes: 120,
     // 岗位条件筛选：0 或空表示不限，关键词留空表示不启用。
     jobFilterSalaryMinMonthly: 0,
     jobFilterSalaryMinDaily: 0,
@@ -462,6 +493,24 @@
     next.inboxMinWaitSeconds = Math.max(5, Number(next.inboxMinWaitSeconds) || DEFAULT_CONFIG.inboxMinWaitSeconds);
     // 追加文本保留换行，避免和公司名归一化共用会压平换行的 normalizeText。
     next.resumeImageFollowUpText = normalizeMessageText(next.resumeImageFollowUpText);
+
+    // ===== 风控节奏（v0.6.0）=====
+    // 0 表示不限；老配置缺字段时补默认值，但绝不把用户已经设的 0（不限）改成有值。
+    next.sessionGreetLimit = Math.max(0, Math.round(Number(next.sessionGreetLimit) || 0));
+    next.dailyGreetLimit = Math.max(0, Math.round(Number(next.dailyGreetLimit) || 0));
+    next.sessionImageLimit = Math.max(0, Math.round(Number(next.sessionImageLimit) || 0));
+    next.dailyImageLimit = Math.max(0, Math.round(Number(next.dailyImageLimit) || 0));
+    next.imageDelayMinSeconds = Math.max(0, Number(next.imageDelayMinSeconds) || 0);
+    next.imageDelayMaxSeconds = Math.max(next.imageDelayMinSeconds, Number(next.imageDelayMaxSeconds) || 0);
+    next.inboxRecordGapMinSeconds = Math.max(0, Number(next.inboxRecordGapMinSeconds) || 0);
+    next.inboxRecordGapMaxSeconds = Math.max(next.inboxRecordGapMinSeconds, Number(next.inboxRecordGapMaxSeconds) || 0);
+    next.paceProfile = next.paceProfile === 'custom' ? 'custom' : 'human';
+    next.paceMedianSeconds = Math.max(1, Number(next.paceMedianSeconds) || DEFAULT_CONFIG.paceMedianSeconds);
+    next.pollJitterPercent = Math.max(0, Math.min(90, Number(next.pollJitterPercent) || 0));
+    next.pollIdleBackoff = Math.max(1, Math.min(10, Number(next.pollIdleBackoff) || 1));
+    // 风控熔断默认开启：缺字段按 true 处理，只有显式 false 才关闭。
+    next.riskGuardEnabled = next.riskGuardEnabled !== false;
+    next.riskCooldownMinutes = Math.max(5, Number(next.riskCooldownMinutes) || DEFAULT_CONFIG.riskCooldownMinutes);
 
     return next;
   }
@@ -2978,6 +3027,33 @@
             <p class="za-hint">间隔会在最小/最大之间取小数随机值；长休息按概率插入一段更长停顿，避免固定节奏。</p>
           </section>
 
+          <section class="za-section" data-feature-section="riskPace">
+            <h3>风控节奏（降低封号风险）</h3>
+            <p class="za-hint">这一组只控制"投多少、慢多少"，不改变筛选和发送内容。全部设成 0 就等于不限制（旧行为）。</p>
+            <div class="za-grid-2">
+              <label title="本轮沟通成功达到这个数就停，需要手动点「开始」再继续；被条件筛掉的岗位不计入">单次沟通上限<input data-field="sessionGreetLimit" type="number" min="0" step="1" placeholder="0 表示不限"></label>
+              <label title="当天沟通成功总数，按本地日期跨天清零，跨标签页共享">每日沟通上限<input data-field="dailyGreetLimit" type="number" min="0" step="1" placeholder="0 表示不限"></label>
+              <label title="消息页一次「开始」之后最多补发多少个简历">单次补发上限<input data-field="sessionImageLimit" type="number" min="0" step="1" placeholder="0 表示不限"></label>
+              <label title="当天最多补发多少个简历">每日补发上限<input data-field="dailyImageLimit" type="number" min="0" step="1" placeholder="0 表示不限"></label>
+              <label title="沟通后至少要等这么久才补发图片">发图延迟下限(秒)<input data-field="imageDelayMinSeconds" type="number" min="0" step="10"></label>
+              <label title="每个岗位在这段区间里按自己的哈希取一个固定值">发图延迟上限(秒)<input data-field="imageDelayMaxSeconds" type="number" min="0" step="10"></label>
+              <label title="消息页同一批里两条补发之间的间隔">补发间隔下限(秒)<input data-field="inboxRecordGapMinSeconds" type="number" min="0" step="10"></label>
+              <label title="消息页同一批里两条补发之间的间隔">补发间隔上限(秒)<input data-field="inboxRecordGapMaxSeconds" type="number" min="0" step="10"></label>
+              <label title="兜底轮询在基础间隔上下浮动的比例">轮询抖动(%)<input data-field="pollJitterPercent" type="number" min="0" max="90" step="5"></label>
+              <label title="连续空转后轮询最多放慢几倍">空转退避倍数<input data-field="pollIdleBackoff" type="number" min="1" max="10" step="1"></label>
+              <label title="锚定节奏时长的中位数，长尾会明显更长">节奏中位数(秒)<input data-field="paceMedianSeconds" type="number" min="1" step="5"></label>
+              <label title="冷却期内点「开始」会被拒绝，避免二次处罚">熔断冷却(分钟)<input data-field="riskCooldownMinutes" type="number" min="5" step="5"></label>
+            </div>
+            <label class="za-label">沟通间隔风格</label>
+            <select data-field="paceProfile" title="沟通间隔风格">
+              <option value="human">拟人长尾（推荐，对数正态，多数 20~30 秒，少数几分钟）</option>
+              <option value="custom">自定义（只用上面的最小/最大间隔，等同旧版）</option>
+            </select>
+            <label class="za-check"><input data-field="riskGuardEnabled" type="checkbox"> 风控熔断（检测到验证码/异常提示就停，并冷却一段时间）</label>
+            <p class="za-hint" data-risk-usage>今日额度统计会在刷新面板后更新。</p>
+            <p class="za-hint">限额判断只看"沟通成功"和"补发成功"，被筛选掉的岗位不占用额度。单次上限达到后必须手动点「开始」才会继续，刷新页面也不会自动接着跑。</p>
+          </section>
+
           <section class="za-section" data-feature-section="jobFilter">
             <h3>岗位条件筛选</h3>
             <div class="za-grid-2">
@@ -3759,6 +3835,7 @@
       this.renderCompanyBlacklistRules();
       this.renderBossActiveFilterOptions();
       this.renderJobFilterOptions();
+      renderRiskUsage();
     },
 
     // 调试日志不属于运行配置，单独同步本地开关和日志条数。
@@ -4905,18 +4982,61 @@
         const skipReasons = { missingConversation: 0, duplicate: 0, failed: 0, sending: 0 };
         this.lastSkipReasons = skipReasons;
 
-        for (let index = 0; index < queue.length; index += 1) {
+        // 风控节奏：单次/每日额度取最小，超出部分留着下一轮（不撤销，队列里还是 pending）。
+        const sessionRemain = InboxSession.remaining(config.sessionImageLimit);
+        const dailyRemain = DailyStats.remaining('images', config.dailyImageLimit);
+        const quota = Math.min(queue.length, sessionRemain, dailyRemain);
+        if (quota <= 0) {
+          const message = dailyRemain <= 0
+            ? `今日已补发 ${DailyStats.load().images} 个，达到每日上限 ${config.dailyImageLimit}（明天自动清零）`
+            : `本轮已补发 ${InboxSession.load().sent} 个，达到单次上限 ${config.sessionImageLimit}；请在消息页手动点「开始」继续`;
+          UI.setStatus(message, 'warn');
+          logDebugEvent('inbox_quota_reached', {
+            sessionRemain,
+            dailyRemain,
+            sessionSent: InboxSession.load().sent,
+            dailyImages: DailyStats.load().images,
+          }, 'warn');
+          // 用独立标记而不是 manual：manual 是"用户自己按了停止"，语义不同。
+          // quotaStop 只拦住自动监听重新接管，用户手动点「开始」就会清掉。
+          runtime.inboxQuotaStop = true;
+          InboxWatcher.stop('补发额度用完');
+          this.finish();
+          return { sentCount: 0, skippedCount: 0, quotaReached: true, message };
+        }
+        const batchQueue = queue.slice(0, quota);
+        if (batchQueue.length < queue.length) {
+          logDebugEvent('inbox_quota_partial', {
+            queued: queue.length,
+            batch: batchQueue.length,
+            sessionRemain,
+            dailyRemain,
+          });
+        }
+
+        for (let index = 0; index < batchQueue.length; index += 1) {
           if (runtime.stopRequested || epoch !== runtime.runEpoch) break;
-          const record = queue[index];
+          const record = batchQueue[index];
           UI.setStatus(
-            `补发 ${index + 1}/${queue.length}：${record.jobName || record.company || '未知岗位'}`,
+            `补发 ${index + 1}/${batchQueue.length}：${record.jobName || record.company || '未知岗位'}`,
             'info',
           );
           const outcome = await this.processRecord(record, { quiet: Boolean(opts.fromWatcher) });
-          if (outcome === 'sent') sentCount += 1;
-          else skippedCount += 1;
-          // 每个会话之间留一点拟人停顿。
-          await sleep(900 + Math.random() * 900);
+          if (outcome === 'sent') {
+            sentCount += 1;
+            DailyStats.bump('images');
+            InboxSession.bump(1);
+          } else {
+            skippedCount += 1;
+          }
+          // 每个会话之间留一段随机间隔：不再是整齐的 1~2 秒，避免固定节奏。
+          const gapMs = index < batchQueue.length - 1 ? getInboxRecordGapMs() : 0;
+          if (gapMs > 0) {
+            UI.setStatus(`下一条补发：等待 ${Math.round(gapMs / 1000)} 秒`, 'info');
+            await sleepRespectingStop(gapMs);
+          } else {
+            await sleep(900 + Math.random() * 900);
+          }
         }
 
         if (runtime.stopRequested || epoch !== runtime.runEpoch) return;
@@ -5347,22 +5467,34 @@
     timer: 0,
     started: false,
     storageBound: false,
+    // 连续空转次数：用来给兜底轮询退避，有活就归零。
+    idleTicks: 0,
 
     start(reason) {
       // 监听属于「只沟通模式」的下半段：老流程（列表页直接跳聊天页发送）不能被它抢活。
       if (!config.listOnlyMode || !isChatPage() || !config.inboxWatchMode) return false;
+      // 熔断冷却期内不接管：再补发只会加重处罚。
+      if (getRiskCooldownRemainingSeconds() > 0) return false;
       if (this.started) return true;
       this.started = true;
       runtime.inboxWatchActive = true;
       runtime.inboxWatchManualStop = false;
+      // 用户主动点「开始」= 新的一轮，单次补发额度重新计算；
+      // 页面刷新/路由切换触发的 autoStart 不清零，否则"到顶就停"会被刷新绕过去。
+      if (reason === 'manual') {
+        InboxSession.reset();
+        runtime.inboxQuotaStop = false;
+      }
+      this.idleTicks = 0;
       this.bindStorage();
       logDebugEvent('inbox_watch_start', {
         reason,
         intervalSeconds: Number(config.inboxWatchIntervalSeconds),
         minWaitSeconds: Number(config.inboxMinWaitSeconds),
+        imageDelay: [Number(config.imageDelayMinSeconds), Number(config.imageDelayMaxSeconds)],
       });
       UI.setStatus(
-        `消息页监听中（${config.inboxWatchIntervalSeconds} 秒兜底轮询）：招聘页一沟通，这里自动补图片`,
+        `消息页监听中（${config.inboxWatchIntervalSeconds} 秒兜底轮询，随机抖动）：招聘页一沟通，这里随机延迟后补图片`,
         'info',
       );
       this.tick('start');
@@ -5371,17 +5503,23 @@
     },
 
     // 停掉定时器但保留“监听过”的状态判断，供 start/stop 复用。
+    // schedule 用 setTimeout 链（需要随机间隔），两个清理函数都调一遍最稳。
     clearTimer() {
       if (this.timer) {
+        clearTimeout(this.timer);
         clearInterval(this.timer);
         this.timer = 0;
       }
     },
 
+    // 兜底轮询：间隔带 ±jitter% 随机；连续空转时按 pollIdleBackoff 逐步放慢，最多 4 倍。
     schedule() {
       this.clearTimer();
-      const seconds = Math.max(5, Number(config.inboxWatchIntervalSeconds) || 20);
-      this.timer = setInterval(() => this.tick('timer'), seconds * 1000);
+      const seconds = nextPollIntervalSeconds(config.inboxWatchIntervalSeconds, this.idleTicks);
+      this.timer = setTimeout(() => {
+        this.timer = 0;
+        this.tick('timer');
+      }, seconds * 1000);
     },
 
     // manual：用户按的「停止」，此时要记住“别再自动接管”，否则刷新一下又自己跑起来。
@@ -5409,30 +5547,58 @@
       if (!config.listOnlyMode || !config.inboxWatchMode || !isChatPage()) return false;
       if (this.started) return true;
       if (runtime.inboxWatchManualStop || runtime.stopRequested) return false;
+      // 补发额度用完：不自动接管，等用户在消息页手动点「开始」重置本轮额度。
+      if (runtime.inboxQuotaStop) return false;
       // 等聊天列表渲染出来再接管，否则第一轮必然读不到会话。
       setTimeout(() => this.start(reason || 'auto'), 1200);
       return true;
     },
 
     // 一次补发 = 一个批次。批次进行中不重入，避免通知和轮询各跑一遍。
+    // 注意：所有 return 路径都由 finally 负责续上下一轮定时器，否则监听会"静默停摆"。
     async tick(reason) {
       if (!this.started || runtime.stopRequested) return;
-      if (runtime.automationLoopActive) return;
       if (!isChatPage() || !config.listOnlyMode) return;
+      if (runtime.automationLoopActive) {
+        // 上一批还在发：过一会儿再看，别叠加批次。
+        this.schedule();
+        return;
+      }
 
       try {
-        await Database.open();
-        const queue = await InboxService.loadQueue();
-        if (!queue.length) return;
-
-        // 刚沟通的会话还没排进 BOSS 的消息列表，先等一会儿，避免每轮都白跑一次匹配。
-        const minWaitMs = Math.max(5, Number(config.inboxMinWaitSeconds) || 25) * 1000;
-        const now = Date.now();
-        const ready = queue.filter((record) => now - InboxService.timeOf(record) >= minWaitMs);
-        if (!ready.length) {
-          logDebugEvent('inbox_watch_waiting', { reason, pending: queue.length }, 'info');
+        // 熔断前置：消息页轮询每 60 秒最多扫一次页面文案，撞上验证码就先停。
+        const riskReason = detectRiskChallengeThrottled();
+        if (riskReason) {
+          triggerRiskPause(riskReason);
           return;
         }
+
+        await Database.open();
+        const queue = await InboxService.loadQueue();
+        if (!queue.length) {
+          this.idleTicks += 1;
+          return;
+        }
+
+        // 刚沟通的会话还没排进 BOSS 的消息列表，先等一会儿，避免每轮都白跑一次匹配。
+        // 在此之上再叠一层「每条记录自己的随机延迟」：同样一个岗位要等 2~15 分钟不等，
+        // 每条记录的延迟由它自己的哈希决定，轮询再多次也不会变，不会出现"越等越久"或"每次重抽"。
+        const minWaitMs = Math.max(5, Number(config.inboxMinWaitSeconds) || 25) * 1000;
+        const now = Date.now();
+        const ready = queue.filter((record) => now - InboxService.timeOf(record) >= Math.max(minWaitMs, getRecordImageDelayMs(record)));
+        if (!ready.length) {
+          this.idleTicks += 1;
+          const earliest = queue
+            .map((record) => InboxService.timeOf(record) + getRecordImageDelayMs(record) - now)
+            .sort((a, b) => a - b)[0];
+          logDebugEvent('inbox_watch_waiting', {
+            reason,
+            pending: queue.length,
+            nextInSeconds: Math.max(0, Math.ceil((earliest || 0) / 1000)),
+          }, 'info');
+          return;
+        }
+        this.idleTicks = 0;
 
         const result = await InboxService.run({ records: ready, fromWatcher: true });
         if (!this.started) return;
@@ -5449,6 +5615,10 @@
           reason,
           message: error && error.message || String(error),
         }, 'warn');
+      } finally {
+        // 批次跑完后重新排期（间隔随机 + 空转退避）；被主动停止时 started=false，不再续。
+        if (this.started && !runtime.stopRequested) this.schedule();
+        renderRiskUsage();
       }
     },
   };
@@ -5460,6 +5630,18 @@
     // 手动点击“开始”后的入口：校验配置、初始化存储和索引，然后进入列表循环。
     async start() {
       if (runtime.automationLoopActive) return;
+
+      // 风控冷却期内不允许启动：这是保护账号，不是故障。等时间过去，或者手动清掉冷却记录。
+      const riskRemain = getRiskCooldownRemainingSeconds();
+      if (riskRemain > 0) {
+        const guard = readRiskGuard();
+        UI.setStatus(
+          `风控冷却中：还剩 ${formatCooldown(riskRemain)}（原因：${guard && guard.reason || '风控信号'}）。这段时间不要启动，避免二次处罚`,
+          'error',
+        );
+        logDebugEvent('risk_cooldown_blocked', { remaining: riskRemain, reason: guard && guard.reason }, 'warn');
+        return;
+      }
 
       // 用户主动启动：先解除停止标记，否则下面写 active:true 会被停止闸门压回 false。
       runtime.stopRequested = false;
@@ -5476,8 +5658,10 @@
       // 只沟通模式下，消息页点「开始」= 补发图片和追加语句。
       // 开了自动监听就转成常驻监听（内部会立刻跑一次），否则只跑这一轮。
       if (config.listOnlyMode && isChatPage()) {
+        // 手动启动 = 新的一轮补发，单次额度重新计数（和招聘页「本轮沟通数」同源逻辑）。
+        InboxSession.reset();
         if (!InboxWatcher.start('manual')) InboxService.run();
-        else UI.setStatus('消息页监听已启动：招聘页一沟通，这里自动补图片', 'info');
+        else UI.setStatus('消息页监听已启动：招聘页一沟通，这里会自动延迟补图片', 'info');
         return;
       }
 
@@ -5580,6 +5764,7 @@
       // 顺手清掉工作标签页令牌和归属：否则停止后残留的令牌会让下一次恢复流程继续认领这一单。
       RunState.patch({ pendingTab: null, ownerTabId: '' });
       UI.setRunning(false);
+      renderRiskUsage();
       if (options && options.manual) {
         UI.lockStatus('已停止', 'warn');
       } else {
@@ -5724,6 +5909,8 @@
       if (!state || !state.active || runtime.automationLoopActive || runtime.resumeInProgress) return;
       // 本页用户已经按过“停止”：任何 pageshow / 路由变化都不再触发恢复。
       if (runtime.stopRequested) return;
+      // 熔断冷却期内不恢复：刷新/切页签都不该把自动化重新拉起来。
+      if (getRiskCooldownRemainingSeconds() > 0) return;
       runtime.resumeInProgress = true;
 
       try {
@@ -5879,6 +6066,32 @@
 
           if (Number(config.maxCount) > 0 && Number(state.sentCount || 0) >= Number(config.maxCount)) {
             this.stop(`已达到最大沟通数：${config.maxCount}`);
+            break;
+          }
+
+          // 风控节奏：单次/每日限额。计数只包含"沟通成功"的岗位，
+          // 被条件筛选掉的岗位在 skipJobConditionFilter 里就返回了，不会进 sentCount / DailyStats。
+          const greetLimit = evaluateGreetLimit({
+            sentCount: state.sentCount,
+            sessionLimit: config.sessionGreetLimit,
+            dailyCount: DailyStats.load().greeted,
+            dailyLimit: config.dailyGreetLimit,
+          });
+          if (greetLimit) {
+            logDebugEvent('greet_limit_stop', {
+              kind: greetLimit.kind,
+              message: greetLimit.message,
+              sentCount: Number(state.sentCount || 0),
+              dailyGreeted: DailyStats.load().greeted,
+            }, 'warn');
+            this.stop(greetLimit.message);
+            break;
+          }
+
+          // 熔断：撞上验证码/异常提示立刻停，冷却期内不接受启动。每 60 秒最多扫一次页面。
+          const riskReason = detectRiskChallengeThrottled();
+          if (riskReason) {
+            triggerRiskPause(riskReason);
             break;
           }
 
@@ -6151,6 +6364,8 @@
       }
 
       const state = Object.assign({}, RunState.load() || {}, { pendingJobKey: scanKey });
+      // 记一次"沟通成功"（不符合条件的岗位在筛选阶段就返回了，不会走到这里）。
+      DailyStats.bump('greeted');
       RunState.patch(buildProcessedJobPatch(state, job, cardDomInfo, Object.assign(
         captureJobListPosition(job),
         {
@@ -6565,6 +6780,7 @@
             captureJobListPosition(job),
             { pendingJobKey: '' },
           ));
+          DailyStats.bump('greeted');
           RunState.patch(Object.assign({}, patch, {
             phase: 'list',
             sentCount: Number(state.sentCount || 0) + 1,
@@ -6796,6 +7012,7 @@
         UI.upsertGreetedRecord(sentRecord);
 
         const nextDelaySeconds = nextAutomationDelaySeconds();
+        DailyStats.bump('greeted');
         RunState.patch(buildProcessedJobPatch(state, pendingJob, null, {
           phase: 'returning',
           sentCount: Number(state.sentCount || 0) + 1,
@@ -6892,6 +7109,7 @@
       UI.upsertGreetedRecord(record);
 
       const nextDelaySeconds = nextAutomationDelaySeconds();
+      DailyStats.bump('greeted');
       RunState.patch(buildProcessedJobPatch(currentState, pendingJob, null, {
         phase: 'returning',
         sentCount: Number(currentState.sentCount || 0) + 1,
@@ -9190,6 +9408,302 @@
     },
   };
 
+  // ========================================================================
+  // 风控节奏（v0.6.0）：按天/按轮次的硬限额、节奏随机化、轮询抖动、风控熔断
+  //
+  // 设计原则：全部是"加法"。
+  //   - 限额默认给安全值，但设成 0 就等同于旧版（不限），不改旧行为；
+  //   - 节奏随机化只在 paceProfile='human' 时生效，切成 custom 就回到 v0.5.0 的均匀随机；
+  //   - 图片延迟、批内间隔、轮询抖动都只是"把动作摊开"，不改变发送内容和判定逻辑。
+  // ========================================================================
+
+  // 本地日期键（YYYY-MM-DD）：按用户时区跨天，不用 UTC，免得凌晨算错日子。
+  function getLocalDateKey(date) {
+    const target = date instanceof Date ? date : new Date();
+    const pad = (value) => String(value).padStart(2, '0');
+    return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}`;
+  }
+
+  // 当天计数：沟通成功数 / 已补发简历数。跨标签页共享（localStorage），跨日期自动归零。
+  const DailyStats = {
+    load() {
+      const today = getLocalDateKey();
+      let parsed = null;
+      try {
+        parsed = JSON.parse(localStorage.getItem(APP.dailyStatsKey) || 'null');
+      } catch (_) {
+        parsed = null;
+      }
+      if (!parsed || typeof parsed !== 'object' || parsed.date !== today) {
+        return { date: today, greeted: 0, images: 0 };
+      }
+      return {
+        date: today,
+        greeted: Math.max(0, Number(parsed.greeted) || 0),
+        images: Math.max(0, Number(parsed.images) || 0),
+      };
+    },
+
+    save(stats) {
+      try {
+        localStorage.setItem(APP.dailyStatsKey, JSON.stringify(stats));
+      } catch (_) {}
+    },
+
+    // 每次写之前重新读一遍：两个标签页可能同时在加，不能拿内存里的旧值覆盖。
+    bump(field) {
+      const stats = this.load();
+      if (field === 'greeted') stats.greeted += 1;
+      if (field === 'images') stats.images += 1;
+      this.save(stats);
+      return stats;
+    },
+
+    remaining(field, limit) {
+      const max = Number(limit) || 0;
+      if (max <= 0) return Infinity;
+      return Math.max(0, max - Number(this.load()[field] || 0));
+    },
+  };
+
+  // 消息页"本轮"已补发数：只有用户主动点「开始」才清零。
+  // 自动监听重连、页面刷新、轮询批次都不清零，否则"到顶就停"形同虚设。
+  const InboxSession = {
+    load() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(APP.inboxSessionKey) || 'null');
+        if (!parsed || typeof parsed !== 'object') return { startedAt: 0, sent: 0 };
+        // 跨天自动归零：昨天的「本轮」不该把今天卡在 0 额度上。
+        if (parsed.date !== getLocalDateKey()) return { startedAt: 0, sent: 0 };
+        return { startedAt: Number(parsed.startedAt) || 0, sent: Math.max(0, Number(parsed.sent) || 0) };
+      } catch (_) {
+        return { startedAt: 0, sent: 0 };
+      }
+    },
+
+    save(state) {
+      try {
+        localStorage.setItem(APP.inboxSessionKey, JSON.stringify(Object.assign({ date: getLocalDateKey() }, state)));
+      } catch (_) {}
+    },
+
+    reset() {
+      this.save({ startedAt: Date.now(), sent: 0 });
+    },
+
+    bump(count) {
+      const state = this.load();
+      state.sent += Math.max(0, Number(count) || 0);
+      if (!state.startedAt) state.startedAt = Date.now();
+      this.save(state);
+      return state;
+    },
+
+    remaining(limit) {
+      const max = Number(limit) || 0;
+      if (max <= 0) return Infinity;
+      return Math.max(0, max - Number(this.load().sent || 0));
+    },
+  };
+
+  // 面板里的额度展示：让用户不用翻日志就知道今天投了多少、离上限还有多远。
+  function renderRiskUsage() {
+    const root = runtime.ui && runtime.ui.root;
+    if (!root) return;
+    const target = root.querySelector('[data-risk-usage]');
+    if (!target) return;
+    const today = DailyStats.load();
+    const session = InboxSession.load();
+    const runState = RunState.load() || {};
+    const fmt = (used, limit) => (Number(limit) > 0 ? `${used}/${limit}` : `${used}/不限`);
+    target.textContent = `今日：沟通 ${fmt(today.greeted, config.dailyGreetLimit)}，补发 ${fmt(today.images, config.dailyImageLimit)}；`
+      + `本轮：沟通 ${fmt(Number(runState.sentCount || 0), config.sessionGreetLimit)}，补发 ${fmt(session.sent, config.sessionImageLimit)}`;
+  }
+
+  // 纯函数：沟通限额判定。返回 null 表示还能继续，否则返回停了的原因。  // 每次点击前调用，所以"不符合条件的岗位"根本不会进到这里（它们在筛选阶段就被跳过了）。
+  function evaluateGreetLimit(input) {
+    const data = input || {};
+    const sentCount = Math.max(0, Number(data.sentCount) || 0);
+    const sessionLimit = Math.max(0, Number(data.sessionLimit) || 0);
+    const dailyCount = Math.max(0, Number(data.dailyCount) || 0);
+    const dailyLimit = Math.max(0, Number(data.dailyLimit) || 0);
+
+    if (dailyLimit > 0 && dailyCount >= dailyLimit) {
+      return {
+        kind: 'daily',
+        message: `今日已沟通 ${dailyCount} 个，达到每日上限 ${dailyLimit}（明天自动清零）`,
+      };
+    }
+    if (sessionLimit > 0 && sentCount >= sessionLimit) {
+      return {
+        kind: 'session',
+        message: `本轮已沟通 ${sentCount} 个，达到单次上限 ${sessionLimit}；需要继续请手动点「开始」`,
+      };
+    }
+    return null;
+  }
+
+  // 纯函数：任意字符串 -> [0,1) 的稳定比值。同一条记录每次算出来都一样，
+  // 所以"这条记录等几分钟发图"不会因为轮询而反复重抽。
+  function hashToRatio(input) {
+    const text = String(input || '');
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    return (hash % 100000) / 100000;
+  }
+
+  // 某条待补发记录要等多久才允许发图：在 [min,max] 里按哈希稳定取值。
+  // 作用是把"沟通完 25 秒立刻传图"摊成"2~15 分钟内随机传"，不再是整齐的机器节奏。
+  function getRecordImageDelayMs(record) {
+    const minSeconds = Math.max(0, Number(config.imageDelayMinSeconds) || 0);
+    const maxSeconds = Math.max(minSeconds, Number(config.imageDelayMaxSeconds) || 0);
+    if (maxSeconds <= 0) return 0;
+    const seed = `${(record && record.id) || ''}|${(record && record.jobKey) || ''}|${(record && (record.greetedAt || record.updatedAt)) || ''}`;
+    const ratio = hashToRatio(seed);
+    return Math.round((minSeconds + ratio * (maxSeconds - minSeconds)) * 1000);
+  }
+
+  // 批内两条补发之间的间隔（毫秒）。
+  function getInboxRecordGapMs() {
+    const minSeconds = Math.max(0, Number(config.inboxRecordGapMinSeconds) || 0);
+    const maxSeconds = Math.max(minSeconds, Number(config.inboxRecordGapMaxSeconds) || 0);
+    if (maxSeconds <= 0) return 0;
+    return Math.round((minSeconds + Math.random() * (maxSeconds - minSeconds)) * 1000);
+  }
+
+  // 沟通间隔采样：
+  //   human（默认）——对数正态，中位数 paceMedianSeconds，长尾能拖到中位数的 4~8 倍；
+  //   custom——沿用 delayMin/delayMax 的均匀随机，等于 v0.5.0 的行为。
+  function samplePaceSeconds() {
+    const min = Math.max(1, Number(config.delayMin) || DEFAULT_CONFIG.delayMin);
+    const max = Math.max(min, Number(config.delayMax) || DEFAULT_CONFIG.delayMax);
+    if (config.paceProfile === 'custom') return randomDelaySeconds(min, max);
+
+    const median = Math.max(min, Number(config.paceMedianSeconds) || DEFAULT_CONFIG.paceMedianSeconds);
+    // Box–Muller 取标准正态，再乘 sigma 做对数正态：多数落在中位数附近，少数明显偏长。
+    const gauss = Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+    const sigma = 0.75;
+    const seconds = median * Math.exp(gauss * sigma);
+    const upper = Math.max(median * 6, max);
+    return Math.round(Math.min(upper, Math.max(min, seconds)) * 10) / 10;
+  }
+
+  // 纯函数：下一次兜底轮询的秒数。
+  // base 秒 ± jitter%，空队列连续多少次后按 idleBackoff 退避（上限 4 倍，避免彻底不醒来）。
+  function nextPollIntervalSeconds(baseSeconds, idleTicks) {
+    const base = Math.max(5, Number(baseSeconds) || 20);
+    const jitter = Math.max(0, Math.min(90, Number(config.pollJitterPercent) || 0)) / 100;
+    const jittered = base * (1 + (Math.random() * 2 - 1) * jitter);
+    const backoff = Math.max(1, Number(config.pollIdleBackoff) || 1);
+    const idle = Math.max(0, Number(idleTicks) || 0);
+    // 连续 3 次空转才开始退避，每次多一档，最多 backoff 倍。
+    const factor = idle < 3 ? 1 : Math.min(backoff, 1 + (idle - 2) * 0.5);
+    return Math.max(5, Math.round(jittered * factor * 10) / 10);
+  }
+
+  // 纯函数：风控提示文案匹配。只认平台风控/验证页面才会出现的强信号词。
+  function matchRiskText(text) {
+    const source = normalizeText(text);
+    if (!source) return '';
+    const patterns = [
+      /安全验证/,
+      /请完成验证/,
+      /拖动.{0,4}滑块/,
+      /滑动验证/,
+      /操作(?:过于|太)频繁/,
+      /账号存在异常/,
+      /异常行为/,
+      /访问受限/,
+    ];
+    const hit = patterns.find((pattern) => pattern.test(source));
+    return hit ? hit.source : '';
+  }
+
+  // 现场检测：URL / 验证码元素 / 可见文案，三路任一命中即认为撞上风控。
+  function detectRiskChallenge() {
+    if (!config.riskGuardEnabled) return '';
+    const url = String(location.href || '');
+    if (/\/(?:verify|captcha|security-check|punish|appeal)/i.test(url)) return 'url';
+
+    const nodes = Array.from(document.querySelectorAll(
+      '[class*="captcha"], [id*="captcha"], iframe[src*="captcha"], [class*="verify-wrap"], [class*="security-check"]',
+    )).filter((element) => !isOwnUiElement(element) && isVisible(element));
+    if (nodes.length) return 'captchaElement';
+
+    // innerText 比较贵，这里只在显式调用处检查（列表每轮一次、消息页每个批次一次），并且加了节流。
+    const text = (document.body && document.body.innerText) || '';
+    return matchRiskText(text.slice(0, 6000));
+  }
+
+  // 节流包装：同一标签页 60 秒内最多扫一次页面文案。
+  function detectRiskChallengeThrottled() {
+    const now = Date.now();
+    if (now - Number(runtime.lastRiskCheckAt || 0) < 60000) return '';
+    runtime.lastRiskCheckAt = now;
+    return detectRiskChallenge();
+  }
+
+  function readRiskGuard() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(APP.riskGuardKey) || 'null');
+      if (!parsed || typeof parsed !== 'object') return null;
+      return {
+        until: Number(parsed.until) || 0,
+        reason: normalizeText(parsed.reason),
+        at: Number(parsed.at) || 0,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function clearRiskGuard() {
+    try {
+      localStorage.removeItem(APP.riskGuardKey);
+    } catch (_) {}
+  }
+
+  // 冷却剩余秒数；没在冷却里返回 0。
+  function getRiskCooldownRemainingSeconds() {
+    const guard = readRiskGuard();
+    if (!guard || !guard.until) return 0;
+    return Math.max(0, Math.ceil((guard.until - Date.now()) / 1000));
+  }
+
+  function formatCooldown(seconds) {
+    const total = Math.max(0, Math.round(Number(seconds) || 0));
+    const minutes = Math.floor(total / 60);
+    const rest = total % 60;
+    return minutes > 0 ? `${minutes} 分 ${rest} 秒` : `${rest} 秒`;
+  }
+
+  // 触发熔断：写冷却时间 -> 停掉招聘页和消息页 -> 状态栏说清楚。
+  // 冷却期内 start() 会直接拒绝启动，必须等时间过去（这是保护账号，不是 bug）。
+  function triggerRiskPause(reason) {
+    const minutes = Math.max(5, Number(config.riskCooldownMinutes) || DEFAULT_CONFIG.riskCooldownMinutes);
+    const until = Date.now() + minutes * 60000;
+    try {
+      localStorage.setItem(APP.riskGuardKey, JSON.stringify({ until, reason: normalizeText(reason), at: Date.now() }));
+    } catch (_) {}
+    logDebugEvent('risk_guard_triggered', { reason, minutes, until }, 'warn');
+    UI.setStatus(
+      `检测到平台风控信号（${reason || '未知'}），已自动停止并冷却 ${minutes} 分钟；这期间不要重新启动`,
+      'error',
+    );
+    InboxWatcher.stop('风控熔断');
+    Automation.stop('风控熔断');
+    UI.setStatus(
+      `已熔断：${reason || '风控信号'}，冷却 ${minutes} 分钟后再试`,
+      'error',
+      { force: true },
+    );
+    return { until, minutes };
+  }
+
+
   // 岗位的「多面标识」：同一岗位在列表页流程、聊天页恢复、消息页补发里字段并不一致，
   // 用单一 key 判重一定会漏：
   //   - 拿不到加密 ID 时 jobKey 会退化成 dom:/loose:/signature:，跨会话不一样；
@@ -11323,12 +11837,13 @@
   }
 
   // 下一次沟通前的等待：小概率插入长休息，模拟人看列表、临时离开的停顿。
+  // 基础间隔交给 samplePaceSeconds：默认对数正态长尾，切成 custom 就退回旧的均匀随机。
   function nextAutomationDelaySeconds() {
     const chance = Math.max(0, Math.min(100, Number(config.randomBreakChance || 0)));
     if (chance > 0 && Math.random() * 100 < chance) {
       return randomDelaySeconds(config.randomBreakMin, config.randomBreakMax);
     }
-    return randomDelaySeconds(config.delayMin, config.delayMax);
+    return samplePaceSeconds();
   }
 
   // 从 localStorage 中的 RunState 恢复 pendingJob，并补齐运行所需的派生字段。
@@ -11827,6 +12342,16 @@
   // Promise 版延时。
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  // 分段 sleep：每 500ms 检查一次停止标记，几十秒到几分钟的等待也能立刻停下。
+  async function sleepRespectingStop(ms) {
+    const deadline = Date.now() + Math.max(0, Number(ms) || 0);
+    while (Date.now() < deadline) {
+      if (runtime.stopRequested) return false;
+      await sleep(Math.min(500, Math.max(50, deadline - Date.now())));
+    }
+    return !runtime.stopRequested;
   }
 
   // 带状态栏刷新的一秒倒计时等待，用于自动沟通间隔提示。
@@ -13015,6 +13540,36 @@
           resumeImageEnabled: next.resumeImageEnabled,
           listOnlyMode: next.listOnlyMode,
         };
+      },
+      // 风控节奏用例：限额判定、发图延迟稳定性、轮询抖动、熔断文案匹配。
+      riskEvaluateLimit(input) {
+        return evaluateGreetLimit(input || {});
+      },
+      riskMatchText(text) {
+        return matchRiskText(text || '');
+      },
+      riskImageDelaySeconds(record, overrides) {
+        return this.withConfigOverride(overrides, () => getRecordImageDelayMs(record || {}) / 1000);
+      },
+      riskPollInterval(baseSeconds, idleTicks, overrides) {
+        return this.withConfigOverride(overrides, () => nextPollIntervalSeconds(baseSeconds, idleTicks));
+      },
+      riskPaceSample(overrides) {
+        return this.withConfigOverride(overrides, () => samplePaceSeconds());
+      },
+      // 统一的"临时改配置跑一次"包装，避免每个用例都抄一遍备份/恢复。
+      // 参数名故意不叫 run：静态检查会把裸调用同名标识符当成漏写 this.。
+      withConfigOverride(overrides, task) {
+        const backup = {};
+        Object.keys(overrides || {}).forEach((key) => {
+          backup[key] = config[key];
+          config[key] = overrides[key];
+        });
+        try {
+          return task();
+        } finally {
+          Object.keys(backup).forEach((key) => { config[key] = backup[key]; });
+        }
       },
       resetDialogThrottle() {
         runtime.lastBossDialogDismissAt = 0;
