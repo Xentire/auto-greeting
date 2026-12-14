@@ -704,6 +704,43 @@
     assert('瞄准停顿有正的下限', aimRange.min > 0, String(aimRange.min));
     assert('瞄准停顿区间有效', aimRange.max > aimRange.min, `${aimRange.min}~${aimRange.max}`);
     assert('瞄准停顿区间宽度不小于 200ms', aimRange.max - aimRange.min >= 200, String(aimRange.max - aimRange.min));
+
+    // 39. 招呼语模板池：一行一条、空行忽略；同岗位稳定、不同岗位分散。
+    const poolText = '您好，看到{jobName}在招人\n\n老师好，想投{company}的{jobName}\n   \n您好，我的项目正好对口{jobName}  ';
+    const poolList = api.greetingPoolParse(poolText);
+    assert('模板池按行解析并忽略空行', poolList.length === 3, JSON.stringify(poolList));
+
+    const poolJob = { jobKey: 'key_pool_1', company: '武汉星野科技', jobName: 'Java后端开发' };
+    const pickA = api.greetingPoolPick(poolJob, poolText);
+    const pickB = api.greetingPoolPick(poolJob, poolText);
+    assert('同一岗位每次取到同一条模板', pickA === pickB && Boolean(pickA), `${pickA} vs ${pickB}`);
+    assert('模板里的占位符被替换', pickA.includes('Java后端开发') && !pickA.includes('{jobName}'), pickA);
+
+    const usedTemplates = new Set();
+    for (let i = 0; i < 40; i += 1) {
+      usedTemplates.add(api.greetingPoolPick({ jobKey: `key_pool_${i}`, company: `公司${i}`, jobName: `岗位${i}` }, poolText));
+    }
+    assert('不同岗位会分散到不同模板', usedTemplates.size >= 2, `${usedTemplates.size} 种`);
+
+    assert('模板池为空时不顶替原有招呼语', api.greetingPoolPick(poolJob, '') === '', 'empty');
+
+    // 40. 仅对方回复后发图：识别聊天区里的对方消息。
+    stage.innerHTML = '<div class="chat-message"><div class="im-list"><div class="item-myself">您好</div></div></div>';
+    assert('只有自己的消息时判为未回复', api.conversationHasFriendMessage() === false, String(api.conversationHasFriendMessage()));
+
+    stage.innerHTML = '<div class="chat-message"><div class="im-list"><div class="item-myself">您好</div><div class="item-friend">在的，发下简历</div></div></div>';
+    assert('对方回过消息后判为已回复', api.conversationHasFriendMessage() === true, String(api.conversationHasFriendMessage()));
+
+    clearStage();
+    assert('聊天区不存在时不误拦（返回 null）', api.conversationHasFriendMessage() === null, String(api.conversationHasFriendMessage()));
+
+    // 41. 默认值：降到正常求职者的量级，且默认只在对方回复后发图。
+    const riskDefaults = api.riskDefaults();
+    assert('默认每日沟通上限 25', riskDefaults.dailyGreetLimit === 25, String(riskDefaults.dailyGreetLimit));
+    assert('默认单次沟通上限 10', riskDefaults.sessionGreetLimit === 10, String(riskDefaults.sessionGreetLimit));
+    assert('默认每日补发上限 25', riskDefaults.dailyImageLimit === 25, String(riskDefaults.dailyImageLimit));
+    assert('默认单次补发上限 10', riskDefaults.sessionImageLimit === 10, String(riskDefaults.sessionImageLimit));
+    assert('默认仅对方回复后发简历', riskDefaults.imageOnlyAfterReply === true, String(riskDefaults.imageOnlyAfterReply));
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }

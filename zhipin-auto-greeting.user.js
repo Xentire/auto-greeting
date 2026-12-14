@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.6.1
+// @version      0.6.2
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.6.1',
+    version: '0.6.2',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -140,6 +140,9 @@
     fastReplies: [],
     textSource: 'text',
     customText: APP.defaultGreetingText,
+    // 招呼语模板池：一行一条，非空时优先于常用语/自定义文本。
+    // 同一个岗位按哈希稳定取同一条，不同岗位会分散到不同模板，避免所有人收到一模一样的话。
+    greetingPoolText: '',
     // 是否由脚本发送招呼语文本（放在简历图片之前）。
     // 关闭时脚本不写任何文本，只发简历图片和图片后的追加语句，招呼语交给 BOSS 自动打招呼。
     sendGreetingText: true,
@@ -182,13 +185,15 @@
     maxCount: 0,
     // ===== 风控节奏（v0.6.0 新增，只做加法：全部 0 或关闭时行为与 v0.5.0 完全一致）=====
     // 单次上限：本轮"沟通成功"达到这个数就停，要手动再点「开始」才继续。不符合条件的岗位不计入。
-    sessionGreetLimit: 40,
+    // v0.6.2 从 40 降到 10：一个下午连着投 40 个，平台侧看就是机器人。
+    sessionGreetLimit: 10,
     // 每日上限：当天"沟通成功"总数（按本地日期，跨标签页共享，第二天自动清零）。
-    dailyGreetLimit: 100,
+    // v0.6.2 从 100 降到 25：普通求职者一天的主动沟通量就在这个区间。
+    dailyGreetLimit: 25,
     // 消息页单次上限：一次「开始」之后最多补发多少个简历，到顶就停，要手动再开。
-    sessionImageLimit: 40,
+    sessionImageLimit: 10,
     // 消息页每日上限。
-    dailyImageLimit: 100,
+    dailyImageLimit: 25,
     // 沟通后多久才允许补发图片：每条记录在这段区间里按自己的哈希稳定取一个值（不会每次轮询重抽）。
     imageDelayMinSeconds: 120,
     imageDelayMaxSeconds: 900,
@@ -229,6 +234,10 @@
     bossActiveCustomOptions: [],
     // 简历图片：打招呼文本发送成功后补发图片，可在图片后追加一句话。
     resumeImageEnabled: false,
+    // 仅对方回复后才发简历图片：默认开启（v0.6.2）。
+    // 无差别给陌生 HR 发图，是"模板群发"最明显的特征，也是被举报的主要原因；
+    // BOSS 本身就限制"对方回复后才能发送图片"。关掉这个开关即回到旧的无条件补发。
+    imageOnlyAfterReply: true,
     resumeImageFollowUpText: '',
     exportType: 'json',
     clearBeforeTime: '',
@@ -481,6 +490,10 @@
     next.randomBreakMin = Math.max(1, Number(next.randomBreakMin) || DEFAULT_CONFIG.randomBreakMin);
     next.randomBreakMax = Math.max(next.randomBreakMin, Number(next.randomBreakMax) || DEFAULT_CONFIG.randomBreakMax);
     next.resumeImageEnabled = Boolean(next.resumeImageEnabled);
+    // 招呼语模板池保留换行（一条模板一行），不能压成单行。
+    next.greetingPoolText = normalizeTextPreserveLines(next.greetingPoolText);
+    // 仅对方回复后才发简历：缺字段（老配置）按 true 处理，只有显式 false 才关闭。
+    next.imageOnlyAfterReply = next.imageOnlyAfterReply !== false;
     // 招呼语发送默认开启：缺字段（老配置）按 true 处理，只有显式 false 才关闭。
     next.sendGreetingText = next.sendGreetingText !== false;
     // 新标签页发送默认开启：缺字段（老配置）时按 true 处理，只有显式 false 才关闭。
@@ -2981,9 +2994,16 @@
               </div>
             </div>
 
+            <div class="za-mode-block">
+              <label class="za-label">招呼语模板池（一行一条，留空则用上面的方式）</label>
+              <textarea data-field="greetingPoolText" rows="4" placeholder="一行一条，按岗位稳定轮换，避免所有人收到同一句&#10;例如：&#10;您好，看到{jobName}在招人，我的项目经历和这个方向很契合&#10;老师好，想投{company}的{jobName}，方便看下我的简历吗"></textarea>
+              <p class="za-hint">填了就优先用这里：同一个岗位重试仍用同一条，不同岗位会分散到不同模板。支持 {jobName}、{company} 等占位符。</p>
+            </div>
+
             <div class="za-image-block">
               <label class="za-check"><input data-field="sendGreetingText" type="checkbox"> 发送我设置的招呼语（在简历图片之前）</label>
               <label class="za-check"><input data-field="resumeImageEnabled" type="checkbox"> 打招呼后自动发送简历图片</label>
+              <label class="za-check"><input data-field="imageOnlyAfterReply" type="checkbox"> 仅对方回复后发简历（大幅降低被判群发的风险）</label>
               <div class="za-image-actions">
                 <input data-role="resumeImageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
                 <button type="button" data-action="chooseResumeImage">选择图片</button>
@@ -4814,8 +4834,13 @@
       return this.sendText(resolved.text, job, resolved.messageType);
     },
 
-    // 解析本轮要发的招呼语：常用语模式走常用语，其它模式走自定义文本/外部接口。
+    // 解析本轮要发的招呼语：模板池优先，其次常用语，最后自定义文本/外部接口。
     async resolveGreetingText(job) {
+      // 模板池填了就按岗位哈希稳定轮换：不同 HR 收到不同的话，同一岗位重试仍用同一条。
+      const poolText = pickGreetingFromPool(job);
+      if (poolText) {
+        return { messageType: 'poolText', text: poolText };
+      }
       if (config.greetingMode === 'fastReply') {
         return this.resolveFastReplyText(job);
       }
@@ -4982,7 +5007,7 @@
 
         let sentCount = 0;
         let skippedCount = 0;
-        const skipReasons = { missingConversation: 0, duplicate: 0, failed: 0, sending: 0 };
+        const skipReasons = { missingConversation: 0, duplicate: 0, failed: 0, sending: 0, waitingReply: 0 };
         this.lastSkipReasons = skipReasons;
 
         // 风控节奏：单次/每日额度取最小，超出部分留着下一轮（不撤销，队列里还是 pending）。
@@ -5051,6 +5076,7 @@
         if (skipReasons.duplicate) reasonParts.push(`${skipReasons.duplicate} 个此前已发过`);
         if (skipReasons.failed) reasonParts.push(`${skipReasons.failed} 个发送失败`);
         if (skipReasons.sending) reasonParts.push(`${skipReasons.sending} 个正在其它标签页发送`);
+        if (skipReasons.waitingReply) reasonParts.push(`${skipReasons.waitingReply} 个等对方回复后再发（已开启「仅对方回复后发简历」）`);
         UI.setStatus(
           `补发完成：已发 ${sentCount} 个，跳过 ${skippedCount} 个${reasonParts.length ? `（${reasonParts.join('，')}）` : ''}`,
           sentCount ? 'ok' : 'warn',
@@ -5366,6 +5392,29 @@
         return 'skipped';
       }
 
+      // 仅对方回复后才发简历：只发图、从不等人回话，是平台判定"骚扰/模板群发"最直接的依据，
+      // 也最容易招来举报。判断结果未知（null，聊天区没渲染）时不拦，避免 BOSS 改版把所有人卡住。
+      if (config.imageOnlyAfterReply) {
+        const replied = conversationHasFriendMessage();
+        if (replied === false) {
+          logDebugEvent('inbox_waiting_reply', {
+            jobKey,
+            job: summarizeJobForDebug(record),
+          });
+          if (!opts.quiet) {
+            UI.setStatus(
+              `${record.bossName || 'HR'}（${record.company || '公司未知'}）还没回复，等对方回话后再发简历；不想等可关掉「仅对方回复后发简历」`,
+              'warn',
+            );
+          }
+          this.countSkip('waitingReply');
+          return 'skipped';
+        }
+        if (replied === null) {
+          logDebugEvent('inbox_reply_state_unknown', { jobKey }, 'warn');
+        }
+      }
+
       // 勾了「发送我设置的招呼语」时，平台那条自动招呼之后补一条自己的常用语，位置在图片之前。
       await this.sendGreetingTextIfNeeded(job);
 
@@ -5428,6 +5477,18 @@
         const resolved = await GreetingService.resolveGreetingText(job);
         const text = normalizeMessageText(resolved && resolved.text);
         if (!text) return;
+        // 只沟通模式下，平台点「沟通」时已经自动发过招呼语。如果脚本配的和平台发的是同一句，
+        // 这里再发就成了"同一个 HR 连收两条一模一样的招呼语"——重复度极高，是最容易被判群发的特征。
+        // 发放前先看当前会话：已经有这段文本就不发。
+        const conversationText = compactForMatch(getCurrentConversationText());
+        const targetText = compactForMatch(text);
+        if (conversationText && targetText.length >= 6 && conversationText.includes(targetText)) {
+          logDebugEvent('inbox_greeting_text_already_present', {
+            job: summarizeJobForDebug(job),
+            messageType: (resolved && resolved.messageType) || '',
+          });
+          return;
+        }
         const beforeSend = await sendChatTextByEnter(text);
         await waitForMessageSent(text, beforeSend);
       } catch (error) {
@@ -9563,6 +9624,28 @@
     return (hash % 100000) / 100000;
   }
 
+  // 招呼语模板池：一行一条。空行忽略，首尾空白裁掉。
+  function parseGreetingPool(text) {
+    return String(text || '')
+      .split('\n')
+      .map((line) => normalizeText(line))
+      .filter(Boolean);
+  }
+
+  // 按岗位哈希从模板池稳定取一条：同一岗位每次取到同一条（重试不会换口吻），
+  // 不同岗位会均匀散开到不同模板，避免当天几十个 HR 收到同一句话。
+  function pickGreetingFromPool(job) {
+    const pool = parseGreetingPool(config.greetingPoolText);
+    if (!pool.length) return '';
+    const seed = [
+      (job && job.jobKey) || '',
+      (job && job.company) || '',
+      (job && job.jobName) || '',
+    ].join('|');
+    const index = Math.min(pool.length - 1, Math.floor(hashToRatio(seed) * pool.length));
+    return interpolateText(pool[index], job || {});
+  }
+
   // 某条待补发记录要等多久才允许发图：在 [min,max] 里按哈希稳定取值。
   // 作用是把"沟通完 25 秒立刻传图"摊成"2~15 分钟内随机传"，不再是整齐的机器节奏。
   function getRecordImageDelayMs(record) {
@@ -10148,6 +10231,28 @@
   }
 
   // 只读取聊天内容区域文本，排除输入框草稿、左侧会话预览和脚本 UI。
+  // 会话里有没有"对方发来的消息"，用来判断这个 HR 是否已经回复过。
+  // 返回 true=已回复，false=只有我们的消息，null=聊天区没渲染出来（无法判断）。
+  // 拿不准一律返回 null：宁可少拦，也不能因为 BOSS 改版把所有人的图都卡住。
+  function conversationHasFriendMessage() {
+    const containers = Array.from(document.querySelectorAll([
+      '.chat-message .im-list',
+      '.chat-record',
+      '.chat-message-list',
+      '.chat-message',
+    ].join(','))).filter((element) => !isOwnUiElement(element) && isVisible(element));
+    if (!containers.length) return null;
+
+    const friendSelectors = [
+      '.item-friend',
+      '.message-friend',
+      '.friend-message',
+      '[class*="item-friend"]',
+      '[class*="message-friend"]',
+    ];
+    return containers.some((element) => friendSelectors.some((selector) => element.querySelector(selector)));
+  }
+
   function getCurrentConversationText() {
     const roots = Array.from(document.querySelectorAll([
       '.chat-record',
@@ -13616,6 +13721,27 @@
       },
       clickAimDelayRange() {
         return { min: AIM_DELAY_MIN_MS, max: AIM_DELAY_MAX_MS };
+      },
+      // 招呼语模板池用例：验证分池解析、按岗位稳定取值、不同岗位会分散。
+      greetingPoolParse(text) {
+        return parseGreetingPool(text || '');
+      },
+      greetingPoolPick(job, poolText) {
+        return this.withConfigOverride({ greetingPoolText: poolText || '' }, () => pickGreetingFromPool(job || {}));
+      },
+      // 仅回复后发图用例：会话里有没有对方消息（true / false / null）。
+      conversationHasFriendMessage() {
+        return conversationHasFriendMessage();
+      },
+      // 默认风控数值用例：确认 v0.6.2 的保守默认值没被改回去。
+      riskDefaults() {
+        return {
+          dailyGreetLimit: DEFAULT_CONFIG.dailyGreetLimit,
+          sessionGreetLimit: DEFAULT_CONFIG.sessionGreetLimit,
+          dailyImageLimit: DEFAULT_CONFIG.dailyImageLimit,
+          sessionImageLimit: DEFAULT_CONFIG.sessionImageLimit,
+          imageOnlyAfterReply: DEFAULT_CONFIG.imageOnlyAfterReply,
+        };
       },
       // 统一的"临时改配置跑一次"包装，避免每个用例都抄一遍备份/恢复。
       // 参数名故意不叫 run：静态检查会把裸调用同名标识符当成漏写 this.。
