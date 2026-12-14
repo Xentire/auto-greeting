@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS直聘自动沟通助手（个人版）
 // @namespace    https://github.com/Xentire/auto-greeting
-// @version      0.6.2
+// @version      0.6.3
 // @description  在 BOSS 直聘搜索结果页自动选择岗位、发送常用语或自定义问候语，并可补发简历图片、按薪资/学历/经验/规模和关键词筛选岗位。
 // @updateURL    https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/Xentire/auto-greeting@main/zhipin-auto-greeting.user.js
@@ -46,7 +46,7 @@
   // 全局常量：集中维护脚本版本、存储 key、BOSS 接口特征和默认问候语。
   const APP = {
     name: 'BOSS自动沟通',
-    version: '0.6.2',
+    version: '0.6.3',
     dbName: 'ZhipinAutoGreetingDB',
     dbVersion: 2,
     configKey: '__zhipin_auto_greeting_config__',
@@ -4660,6 +4660,7 @@
       }
 
       runtime.resumeImageSendingKey = jobKey;
+      runtime.resumeImageUploadedKey = '';
       try {
         const beforeImages = await this.sendImageMessage(asset, job, opts);
         const followUpSent = await this.sendFollowUpText(job);
@@ -4696,12 +4697,15 @@
         if (error && error.zhipinAutoPause) throw error;
         const message = error && error.message || String(error);
         console.warn('[ZhipinAuto] 简历图片发送失败：', message, error);
+        // 到底有没有真的上传过：决定外层能不能撤销占位再重试。
+        const uploaded = Boolean(runtime.resumeImageUploadedKey) && runtime.resumeImageUploadedKey === jobKey;
         logDebugEvent('resume_image_error', {
           message,
+          uploaded,
           job: summarizeJobForDebug(job),
         }, 'warn');
         UI.renderResumeImageResult(false, message);
-        return { error: message };
+        return { error: message, uploaded };
       } finally {
         runtime.resumeImageSendingKey = '';
         RunState.patch({ resumeImageSendingKey: '', resumeImageSendingAt: 0 });
@@ -4716,8 +4720,8 @@
 
       // 上传前最后一道闸：会话里已经有我们的追加语句，或者已经有一张同尺寸的简历图，
       // 就说明这个会话早就发过简历了。台账漏记（key 漂移、清缓存、换浏览器）时靠这里兜住。
-      // prechecked：调用方刚在发招呼语之前查过一次（顺序见 InboxService.processRecord），
-      // 这里再查一遍纯属浪费几秒，而且招呼语刚发出去会污染文本判据，所以直接放行。
+      // prechecked：调用方刚在发招呼语之前查过一次文本判据（顺序见 InboxService.processRecord），
+      // 这里再查纯属浪费几秒，而且招呼语刚发出去会污染文本判据，所以文本判据直接放行。
       if (!opts.prechecked) {
         const handledReason = getConversationHandledReason(job);
         if (handledReason) {
@@ -4727,13 +4731,15 @@
           }, 'warn');
           throw createAlreadySentError(handledReason);
         }
-        if (await conversationHasOurResumeImage()) {
-          logDebugEvent('resume_image_skip_conversation', {
-            reason: 'sameSizeImage',
-            job: summarizeJobForDebug(job),
-          }, 'warn');
-          throw createAlreadySentError('sameSizeImage');
-        }
+      }
+      // 图片判据无论 prechecked 与否都重新查：招呼语刚发出去只影响文本，不影响图片；
+      // 而这里漏判一次，就是真的多发一张图。
+      if (await conversationHasOurResumeImage()) {
+        logDebugEvent('resume_image_skip_conversation', {
+          reason: 'sameSizeImage',
+          job: summarizeJobForDebug(job),
+        }, 'warn');
+        throw createAlreadySentError('sameSizeImage');
       }
 
       const fileInput = await waitForChatImageFileInput();
@@ -4742,6 +4748,9 @@
       await sleep(500);
       const beforeImages = getConversationImageList();
 
+      // 真正把文件塞进上传框之前先标记“已发起上传”：从这一刻起，无论确认超时还是页面刷新，
+      // 都不允许再传第二次。确认失败只是没看清结果，重传才是事故。
+      runtime.resumeImageUploadedKey = normalizeText(getResumeImageIdentityKeys(job)[0]) || 'unknown';
       setNativeFileInputFile(fileInput, file);
 
       const sent = await waitForConversationImageSent(beforeImages);
@@ -5007,7 +5016,7 @@
 
         let sentCount = 0;
         let skippedCount = 0;
-        const skipReasons = { missingConversation: 0, duplicate: 0, failed: 0, sending: 0, waitingReply: 0 };
+        const skipReasons = { missingConversation: 0, duplicate: 0, failed: 0, sending: 0, waitingReply: 0, unconfirmed: 0 };
         this.lastSkipReasons = skipReasons;
 
         // 风控节奏：单次/每日额度取最小，超出部分留着下一轮（不撤销，队列里还是 pending）。
@@ -5077,6 +5086,7 @@
         if (skipReasons.failed) reasonParts.push(`${skipReasons.failed} 个发送失败`);
         if (skipReasons.sending) reasonParts.push(`${skipReasons.sending} 个正在其它标签页发送`);
         if (skipReasons.waitingReply) reasonParts.push(`${skipReasons.waitingReply} 个等对方回复后再发（已开启「仅对方回复后发简历」）`);
+        if (skipReasons.unconfirmed) reasonParts.push(`${skipReasons.unconfirmed} 个上传后没确认到结果，已按已发处理（不会重发）`);
         UI.setStatus(
           `补发完成：已发 ${sentCount} 个，跳过 ${skippedCount} 个${reasonParts.length ? `（${reasonParts.join('，')}）` : ''}`,
           sentCount ? 'ok' : 'warn',
@@ -5456,10 +5466,21 @@
         return 'skipped';
       }
 
-      // 发送报错：会话里已经有图就当发过了（绝不重复发），否则撤销占位，下次启动还能重试。
+      // 发送报错：只要已经发起过上传、或会话里已经有图，就按已发收尾，绝不撤销重试。
+      // 撤销占位 = 下一轮再传一张，这正是"同一个 HR 收到 4 张简历图"的成因。
       if (result && result.error) {
-        if (getConversationImageList().length > 0) {
-          await this.markDone(record, `发送结果未确认但会话里已有图片，按已发处理（${result.error}）`);
+        const hasImage = getConversationImageList().length > 0;
+        const release = shouldReleaseClaimAfterError({ uploaded: Boolean(result.uploaded), hasImage });
+        if (!release) {
+          const reason = result.uploaded ? '已发起上传但结果未确认' : '会话里已有图片';
+          await this.markDone(record, `${reason}，按已发处理（${result.error}）`);
+          logDebugEvent('inbox_send_unconfirmed_keep_claim', {
+            jobKey,
+            uploaded: Boolean(result.uploaded),
+            hasImage,
+            message: result.error,
+          }, 'warn');
+          this.countSkip('unconfirmed');
           return 'skipped';
         }
         releaseResumeImageJobClaim(job);
@@ -9286,6 +9307,14 @@
   }
 
   // 等待图片真正出现在聊天记录：先观察自动发送，再兜底点一次页面发送按钮（图片预览常在那里）。
+  // 图片上传后的确认窗口（秒）：至少 15 秒。
+  // 原来写死 min(等待上限, 10)，大图/弱网时 10 秒内渲染不出新图 → 判为“发送未确认” → 外层重试 → 又传一张。
+  // 一个会话出现 4 张简历图就是这么来的。窗口放大只是让确认更准，真正防重复靠“上传后不重试”。
+  function getImageConfirmTimeoutSeconds(baseSeconds) {
+    const base = Math.max(1, Number(baseSeconds) || 0);
+    return Math.min(30, Math.max(15, base));
+  }
+
   async function waitForConversationImageSent(beforeImages) {
     const watchOptions = {
       observerRoot: getChatObserverRoot(),
@@ -9299,7 +9328,7 @@
     // 只等待页面自动发送图片，绝不点击发送按钮：BOSS 选择文件后会自行上传发送，
     // 再点一次会把同一张图发两遍。
     try {
-      await waitFor(() => (countNewConversationImages(beforeImages) > 0 ? true : null), Math.min(getChatWaitTimeout(), 10), '简历图片发送确认', watchOptions);
+      await waitFor(() => (countNewConversationImages(beforeImages) > 0 ? true : null), getImageConfirmTimeoutSeconds(getChatWaitTimeout()), '简历图片发送确认', watchOptions);
       return true;
     } catch (_) {}
 
@@ -9881,6 +9910,16 @@
       ledgerSize: ResumeImageSentStore.size(),
     });
     return { ok: true, keys, jobKey };
+  }
+
+  // 发送失败之后，是否允许撤销台账占位（撤销 = 允许下一次重试）。
+  // 铁律：只要已经真的发起过上传，就绝不撤销——宁可这个岗位少发一张图，
+  // 也绝不能让同一张图重传第二次（重复发图会被 HR 举报，代价是封号）。
+  function shouldReleaseClaimAfterError(input) {
+    const data = input || {};
+    if (data.uploaded) return false;
+    if (data.hasImage) return false;
+    return true;
   }
 
   // 撤销某个岗位的图片发送占位：只在“确认没发出去”时调用，否则会造成重复发图。
@@ -13742,6 +13781,13 @@
           sessionImageLimit: DEFAULT_CONFIG.sessionImageLimit,
           imageOnlyAfterReply: DEFAULT_CONFIG.imageOnlyAfterReply,
         };
+      },
+      // 重复发图防线用例：失败后是否允许撤销占位、以及图片确认窗口下限。
+      shouldReleaseClaimAfterError(input) {
+        return shouldReleaseClaimAfterError(input || {});
+      },
+      imageConfirmTimeoutSeconds(baseSeconds) {
+        return getImageConfirmTimeoutSeconds(baseSeconds);
       },
       // 统一的"临时改配置跑一次"包装，避免每个用例都抄一遍备份/恢复。
       // 参数名故意不叫 run：静态检查会把裸调用同名标识符当成漏写 this.。

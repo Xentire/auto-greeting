@@ -741,6 +741,17 @@
     assert('默认每日补发上限 25', riskDefaults.dailyImageLimit === 25, String(riskDefaults.dailyImageLimit));
     assert('默认单次补发上限 10', riskDefaults.sessionImageLimit === 10, String(riskDefaults.sessionImageLimit));
     assert('默认仅对方回复后发简历', riskDefaults.imageOnlyAfterReply === true, String(riskDefaults.imageOnlyAfterReply));
+
+    // 42. 重复发图防线：上传一旦发起就不许撤销占位重试（一个会话 4 张图的根因）。
+    assert('已发起上传时禁止撤销占位', api.shouldReleaseClaimAfterError({ uploaded: true }) === false, 'uploaded');
+    assert('会话里已有图片时禁止撤销占位', api.shouldReleaseClaimAfterError({ hasImage: true }) === false, 'hasImage');
+    assert('既没上传也没图才允许重试', api.shouldReleaseClaimAfterError({ uploaded: false, hasImage: false }) === true, 'retryable');
+    assert('上传过且已有图仍禁止撤销', api.shouldReleaseClaimAfterError({ uploaded: true, hasImage: true }) === false, 'both');
+
+    // 43. 图片确认窗口：下限 15 秒，避免弱网/大图被误判为发送失败。
+    assert('确认窗口不低于 15 秒', api.imageConfirmTimeoutSeconds(5) === 15, String(api.imageConfirmTimeoutSeconds(5)));
+    assert('确认窗口上限 30 秒', api.imageConfirmTimeoutSeconds(120) === 30, String(api.imageConfirmTimeoutSeconds(120)));
+    assert('确认窗口保留用户更长设置', api.imageConfirmTimeoutSeconds(20) === 20, String(api.imageConfirmTimeoutSeconds(20)));
   } catch (error) {
     results.push({ name: '测试执行异常', ok: false, detail: error && error.stack || String(error) });
   }
